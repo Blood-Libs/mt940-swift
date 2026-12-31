@@ -1,0 +1,239 @@
+/// Byte spans, SWIFT MT940 tag identifiers, parsing options, and structured error
+/// taxonomy for `mt940_swift`.
+namespace mt940_swift
+
+/// Half-open byte span `[start, end)` referencing an input `[u8]` slice.
+@derive(Copy, Eq, Show)
+pub struct Span {
+    pub start: u64
+    pub end: u64
+}
+
+/// Construct a [[Span]] covering `[start, end)`.
+@inline(always)
+pub fn Span.new(start: u64, end: u64) -> Span {
+    Span { start: start, end: end }
+}
+
+/// Construct an empty [[Span]] at `at`.
+@inline(always)
+pub fn Span.empty(at: u64) -> Span {
+    Span { start: at, end: at }
+}
+
+/// Byte length of `s`.
+@inline(always)
+pub fn Span.len(s: Span) -> u64 {
+    if s.end >= s.start { s.end - s.start } else { 0u64 }
+}
+
+/// Return `true` when `s` has zero length.
+@inline(always)
+pub fn Span.is_empty(s: Span) -> bool {
+    s.end <= s.start
+}
+
+/// Borrow the byte slice `data[s.start..s.end]`.
+@inline(always)
+pub fn Span.slice(s: Span, data: [u8]) -> [u8] from { data } {
+    data[s.start..s.end]
+}
+
+/// Known SWIFT MT940 field tags.
+@derive(Copy, Eq, Show)
+pub enum TagKind {
+    /// `:20:` — Transaction Reference Number (mandatory, starts each statement).
+    Tag20
+    /// `:21:` — Related Reference (optional).
+    Tag21
+    /// `:25:` — Account Identification (mandatory).
+    Tag25
+    /// `:28:` — Statement Number (legacy alias of `:28C:`).
+    Tag28
+    /// `:28C:` — Statement Number / Sequence Number (mandatory).
+    Tag28C
+    /// `:60F:` — Opening Balance (Final / First).
+    Tag60F
+    /// `:60M:` — Opening Balance (Intermediate).
+    Tag60M
+    /// `:61:` — Statement Line (Transaction).
+    Tag61
+    /// `:86:` — Information to Account Owner (per-transaction or per-message).
+    Tag86
+    /// `:62F:` — Closing Balance (Final).
+    Tag62F
+    /// `:62M:` — Closing Balance (Intermediate).
+    Tag62M
+    /// `:64:` — Closing Available Balance (optional).
+    Tag64
+    /// `:65:` — Forward Available Balance (optional, repeatable).
+    Tag65
+    /// Unrecognized tag code.
+    Unknown
+    /// No tag context (e.g. top-level or buffer error).
+    None
+}
+
+/// Return the canonical SWIFT tag label (without colons) for `t`.
+pub fn TagKind.as_str(t: TagKind) -> str {
+    match t {
+        .Tag20 => "20",
+        .Tag21 => "21",
+        .Tag25 => "25",
+        .Tag28 => "28",
+        .Tag28C => "28C",
+        .Tag60F => "60F",
+        .Tag60M => "60M",
+        .Tag61 => "61",
+        .Tag86 => "86",
+        .Tag62F => "62F",
+        .Tag62M => "62M",
+        .Tag64 => "64",
+        .Tag65 => "65",
+        .Unknown => "unknown",
+        .None => "",
+    }
+}
+
+/// Classify a raw SWIFT tag byte slice (e.g. `"20"`, `"28C"`, `"60F"`) into a [[TagKind]].
+@inline
+pub fn classify_tag_bytes(tag: [u8]) -> TagKind {
+    let n: u64 = tag.len()
+    if n == 2u64 {
+        let b0: u8 = tag[0u64]
+        let b1: u8 = tag[1u64]
+        if b0 == 0x32u8 {
+            if b1 == 0x30u8 { return .Tag20 }
+            if b1 == 0x31u8 { return .Tag21 }
+            if b1 == 0x35u8 { return .Tag25 }
+            if b1 == 0x38u8 { return .Tag28 }
+        } else if b0 == 0x36u8 {
+            if b1 == 0x31u8 { return .Tag61 }
+            if b1 == 0x34u8 { return .Tag64 }
+            if b1 == 0x35u8 { return .Tag65 }
+        } else if b0 == 0x38u8 && b1 == 0x36u8 {
+            return .Tag86
+        }
+        return .Unknown
+    }
+    if n == 3u64 {
+        let b0: u8 = tag[0u64]
+        let b1: u8 = tag[1u64]
+        let b2: u8 = tag[2u64]
+        if b0 == 0x32u8 && b1 == 0x38u8 && b2 == 0x43u8 {
+            return .Tag28C
+        }
+        if b0 == 0x36u8 && b1 == 0x30u8 {
+            if b2 == 0x46u8 { return .Tag60F }
+            if b2 == 0x4Du8 { return .Tag60M }
+        }
+        if b0 == 0x36u8 && b1 == 0x32u8 {
+            if b2 == 0x46u8 { return .Tag62F }
+            if b2 == 0x4Du8 { return .Tag62M }
+        }
+        return .Unknown
+    }
+    .Unknown
+}
+
+/// Parsing options controlling strict SWIFT/upstream parity vs lenient bank quirks.
+@derive(Copy, Eq, Show)
+pub struct ParseOptions {
+    /// Reject bytes outside the SWIFT MT101/MT940 X-character set (matching `mt940 1.1.1`).
+    pub strict_swift_charset: bool
+    /// Enforce `:86:` maximum of 6 lines and 65 characters per line (matching `mt940 1.1.1`).
+    pub strict_tag86_limits: bool
+    /// Reject unknown `?DD` ZKA subfield IDs inside structured `:86:` (matching `mt940 1.1.1`).
+    pub strict_subfields: bool
+    /// Allow `?63` in ZKA `:86:` `additional_purpose` even when `strict_subfields` is false.
+    pub allow_subfield_63: bool
+    /// Ignore trailing SWIFT block separator lines (`-`, `-}`) between messages.
+    pub allow_message_separators: bool
+    /// Allow `'S'` prefix in `:61:` transaction type identification code (in addition to `'N'`/`'F'`).
+    pub allow_s_tx_prefix: bool
+}
+
+/// Strict options matching `mt940 1.1.1` (`mt940.pest`) validation rules exactly.
+pub fn ParseOptions.strict() -> ParseOptions {
+    ParseOptions {
+        strict_swift_charset: true,
+        strict_tag86_limits: true,
+        strict_subfields: true,
+        allow_subfield_63: false,
+        allow_message_separators: false,
+        allow_s_tx_prefix: false,
+    }
+}
+
+/// Lenient options accepting common real-world bank extensions (`-` message
+/// separators, ZKA `?63`, `'S'` SWIFT tx type prefix, and >6-line `:86:` blocks).
+pub fn ParseOptions.lenient() -> ParseOptions {
+    ParseOptions {
+        strict_swift_charset: false,
+        strict_tag86_limits: false,
+        strict_subfields: false,
+        allow_subfield_63: true,
+        allow_message_separators: true,
+        allow_s_tx_prefix: true,
+    }
+}
+
+/// Category of SWIFT MT940 parsing, validation, arithmetic, or encoding error.
+@derive(Copy, Eq, Show)
+pub enum Mt940ErrorKind {
+    /// Input bytes are not valid UTF-8.
+    InvalidUtf8
+    /// Input contains no MT940 tags or statements.
+    EmptyInput
+    /// Byte outside the allowed SWIFT character set in strict mode.
+    InvalidSwiftChar
+    /// Encountered a tag code not part of SWIFT MT940.
+    UnknownTag
+    /// Encountered a known MT940 tag in an illegal sequence position.
+    UnexpectedTag
+    /// Statement is missing a mandatory tag (`:20:`, `:25:`, `:28C:`, `:60:`, or `:62:`).
+    MissingRequiredTag
+    /// Field length or syntax does not match SWIFT MT940 rules.
+    InvalidFieldFormat
+    /// Calendar date (`YYMMDD` or `MMDD`) is malformed or out of range (e.g. Feb 30).
+    InvalidDate
+    /// Amount is missing a decimal comma, has multiple commas, bad digits, or overflows `i64`/`u64`.
+    InvalidAmount
+    /// Currency code is not 3 ASCII letters (ISO 4217).
+    InvalidCurrency
+    /// Credit/debit marker is not `C`, `D`, `RC`, or `RD`.
+    InvalidCreditDebit
+    /// Transaction type identification code does not match `[NFS][A-Za-z0-9]{3}`.
+    InvalidTransactionType
+    /// Tag `:28:`/`:28C:` statement or sequence number is malformed.
+    InvalidStatementNo
+    /// Tag `:86:` exceeded 6 lines or 65 bytes per line in strict mode.
+    Tag86LimitExceeded
+    /// Structured `:86:` contained an unknown ZKA `?DD` subfield identifier in strict mode.
+    UnknownSubfield
+    /// Arithmetic overflow during minor-unit scaling or balance reconciliation.
+    ArithmeticOverflow
+    /// Caller-provided destination `[u8]` buffer is too small for serialized output.
+    BufferTooSmall
+}
+
+/// Structured MT940 error with 0-based byte offset, 1-based line number, and tag context.
+@derive(Copy, Eq, Show)
+pub struct Mt940Error {
+    pub kind: Mt940ErrorKind
+    pub offset: u64
+    pub line: u64
+    pub tag: TagKind
+}
+
+/// Construct an [[Mt940Error]] at `(offset, line)` in context `tag`.
+@inline(always)
+pub fn Mt940Error.new(kind: Mt940ErrorKind, offset: u64, line: u64, tag: TagKind) -> Mt940Error {
+    Mt940Error { kind: kind, offset: offset, line: line, tag: tag }
+}
+
+/// Construct a `.BufferTooSmall` [[Mt940Error]] at `offset`.
+@inline(always)
+pub fn Mt940Error.buffer_too_small(offset: u64) -> Mt940Error {
+    Mt940Error { kind: .BufferTooSmall, offset: offset, line: 0u64, tag: .None }
+}

@@ -1,0 +1,1895 @@
+/// Zero-allocation SIMD streaming parser, tag iterator (`Mt940TagIter`),
+/// message state-machine stream (`Mt940Stream`), structured `:86:` ZKA/SEPA
+/// subfield & SEPA tag scanners (`Subfield86Iter`, `SepaTagIter`), summary
+/// scanner (`scan_mt940_summary`), and FNV-1a stream folder (`fold_mt940_stream`)
+/// for SWIFT MT940 bank statements.
+///
+/// Every iterator, view, and event type in this module is `@derive(Copy)` and
+/// runs with **0 heap allocations** (proven under `@budget(max_heap_allocs: 0)`
+/// in the Blood BIR VM), using SIMD `std.bytes.find_byte` and
+/// `std.bytes.is_valid_utf8`.
+namespace mt940_swift
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3u64
+
+/// 128-entry ASCII lookup table for the SWIFT MT101/MT940 X-character set
+/// (`A-Z`, `a-z`, `0-9`, `/ - ? : ( ) . , + { } ' ' \n \r`).
+const SWIFT_ASCII_LUT: [u8; 128] = [
+    // 0x00..0x0F: only 0x0A (\n) and 0x0D (\r)
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 1u8, 0u8, 0u8,
+    // 0x10..0x1F: none
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    // 0x20..0x2F: ' '(0x20), '('(0x28), ')'(0x29), '+'(0x2B), ','(0x2C), '-'(0x2D), '.'(0x2E), '/'(0x2F)
+    1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 1u8, 0u8, 1u8, 1u8, 1u8, 1u8, 1u8,
+    // 0x30..0x3F: '0'..'9'(0x30..0x39), ':'(0x3A), '?'(0x3F)
+    1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 0u8, 0u8, 0u8, 0u8, 1u8,
+    // 0x40..0x4F: 'A'..'O'(0x41..0x4F)
+    0u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8,
+    // 0x50..0x5F: 'P'..'Z'(0x50..0x5A)
+    1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    // 0x60..0x6F: 'a'..'o'(0x61..0x6F)
+    0u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8,
+    // 0x70..0x7F: 'p'..'z'(0x70..0x7A), '{'(0x7B), '}'(0x7D)
+    1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 0u8, 1u8, 0u8, 0u8,
+]
+
+// ---------------------------------------------------------------------------
+// Low-Level Byte & FNV Helpers
+// ---------------------------------------------------------------------------
+
+@inline(always)
+@overflow(wrap)
+priv fn fnv_mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@inline
+@overflow(wrap)
+priv fn fnv_fold_slice(h0: u64, bs: [u8]) -> u64 {
+    let h: u64 = h0
+    let i: u64 = 0u64
+    let n: u64 = bs.len()
+    while i < n {
+        h = (h ^ bs[i].to_u64()) * FNV_PRIME
+        i += 1u64
+    }
+    h
+}
+
+@inline
+@overflow(wrap)
+priv fn fnv_fold_len_slice(h0: u64, bs: [u8]) -> u64 {
+    let h: u64 = fnv_mix(h0, bs.len())
+    fnv_fold_slice(h, bs)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fnv_fold_bytes3(h0: u64, b0: u8, b1: u8, b2: u8) -> u64 {
+    let h: u64 = (h0 ^ b0.to_u64()) * FNV_PRIME
+    h = (h ^ b1.to_u64()) * FNV_PRIME
+    (h ^ b2.to_u64()) * FNV_PRIME
+}
+
+/// Return `true` when `b` is an ASCII decimal digit `'0'..'9'`.
+@inline(always)
+pub fn is_ascii_digit(b: u8) -> bool {
+    b >= 0x30u8 && b <= 0x39u8
+}
+
+/// Return `true` when `b` is an ASCII letter `'A'..'Z'` or `'a'..'z'`.
+@inline(always)
+pub fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 0x41u8 && b <= 0x5Au8) || (b >= 0x61u8 && b <= 0x7Au8)
+}
+
+/// Return `true` when `b` is ASCII alphanumeric.
+@inline(always)
+pub fn is_ascii_alnum(b: u8) -> bool {
+    is_ascii_digit(b) || is_ascii_alpha(b)
+}
+
+/// Return `true` when `b` is an ASCII whitespace byte (`' '`, `'\t'`, `'\n'`, `'\r'`).
+@inline(always)
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == 0x20u8 || b == 0x09u8 || b == 0x0Au8 || b == 0x0Du8
+}
+
+/// Return `true` when ASCII byte `b` belongs to the SWIFT MT940 character set.
+@inline(always)
+pub fn is_swift_ascii(b: u8) -> bool {
+    b < 128u8 && SWIFT_ASCII_LUT[b.to_u64()] != 0u8
+}
+
+/// Validate that every byte in `data[start..end]` conforms to the SWIFT MT101/MT940
+/// character set (ASCII SWIFT characters plus U+2018 `‘` = `0xE2 0x80 0x98`, matching
+/// `mt940.pest`). Zero heap allocations.
+pub fn validate_swift_range(
+    data: [u8],
+    start: u64,
+    end: u64,
+    line: u64,
+    tag: TagKind,
+) fails { Mt940Error } {
+    let p: u64 = start
+    while p < end {
+        let b: u8 = data[p]
+        if b < 128u8 {
+            if SWIFT_ASCII_LUT[b.to_u64()] == 0u8 {
+                fail Mt940Error.new(.InvalidSwiftChar, p, line, tag)
+            }
+            p += 1u64
+        } else if b == 0xE2u8 && p + 2u64 < end && data[p + 1u64] == 0x80u8 && data[p + 2u64] == 0x98u8 {
+            p += 3u64
+        } else {
+            fail Mt940Error.new(.InvalidSwiftChar, p, line, tag)
+        }
+    }
+}
+
+/// Trim leading and trailing ASCII whitespace (`' '`, `'\t'`, `'\r'`, `'\n'`)
+/// from `[start, end)`, returning a [[Span]].
+@inline
+priv fn trim_ascii_span(data: [u8], start: u64, end: u64) -> Span {
+    let s: u64 = start
+    let e: u64 = end
+    while s < e && is_ascii_ws(data[s]) {
+        s += 1u64
+    }
+    while e > s && is_ascii_ws(data[e - 1u64]) {
+        e -= 1u64
+    }
+    Span.new(s, e)
+}
+
+/// Return `true` when the trimmed line `[s, e)` is a SWIFT block separator
+/// (`"-"`, `"-}"`, or `"{1:..."` / `"{4:"`).
+@inline
+priv fn is_message_separator_line(data: [u8], s: u64, e: u64) -> bool {
+    let sp: Span = trim_ascii_span(data, s, e)
+    let n: u64 = sp.len()
+    if n == 0u64 {
+        return false
+    }
+    let a: u64 = sp.start
+    if n == 1u64 && data[a] == 0x2Du8 {
+        return true
+    }
+    if n == 2u64 && data[a] == 0x2Du8 && data[a + 1u64] == 0x7Du8 {
+        return true
+    }
+    false
+}
+
+/// If `data[p..line_end]` starts with `:<alnum>+:` return `.Some((tag_end, val_start))`,
+/// where the tag text is `data[p+1..tag_end]` and value starts at `val_start = tag_end + 1`.
+@inline
+priv fn match_line_tag(data: [u8], p: u64, line_end: u64) -> Option<(u64, u64)> {
+    if p + 2u64 >= line_end || data[p] != 0x3Au8 {
+        return .None
+    }
+    let q: u64 = p + 1u64
+    while q < line_end && is_ascii_alnum(data[q]) {
+        q += 1u64
+    }
+    if q == p + 1u64 || q >= line_end || data[q] != 0x3Au8 {
+        return .None
+    }
+    .Some((q, q + 1u64))
+}
+
+/// Scan line bounds starting at `pos` inside `[pos, end)` using SIMD `find_byte`,
+/// returning `(line_content_end, next_line_start)` where `line_content_end` excludes
+/// trailing `\r\n` or `\n`.
+@inline(always)
+priv fn scan_line_bounds(data: [u8], pos: u64, end: u64) -> (u64, u64) {
+    let nl: u64 = std.bytes.find_byte(data, pos, end, 0x0Au8)
+    let line_end: u64 = if nl > pos && data[nl - 1u64] == 0x0Du8 { nl - 1u64 } else { nl }
+    let next_p: u64 = if nl < end { nl + 1u64 } else { end }
+    (line_end, next_p)
+}
+
+// ---------------------------------------------------------------------------
+// Tag Iterator (`Mt940TagIter`, `@derive(Copy)`, 0 heap allocs)
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation byte-span view of one raw `:TAG:VALUE` field (potentially
+/// spanning multiple lines up to the next `:TAG:` line).
+@derive(Copy, Eq, Show)
+pub struct TagSpan {
+    pub kind: TagKind
+    pub tag: Span
+    pub value: Span
+    pub full: Span
+    pub line: u64
+}
+
+/// Zero-allocation SIMD iterator over `:TAG:VALUE` fields in an MT940 buffer.
+@derive(Copy, Eq, Show)
+pub struct Mt940TagIter {
+    pub pos: u64
+    pub end: u64
+    pub line: u64
+    pub opts: ParseOptions
+    priv seen_any_tag: bool
+}
+
+/// Construct a strict [[Mt940TagIter]] over `data`.
+pub fn Mt940TagIter.new(data: [u8]) -> Mt940TagIter {
+    Mt940TagIter {
+        pos: 0u64,
+        end: data.len(),
+        line: 1u64,
+        opts: ParseOptions.strict(),
+        seen_any_tag: false,
+    }
+}
+
+/// Construct an [[Mt940TagIter]] over `data` with custom [[ParseOptions]].
+pub fn Mt940TagIter.with_options(data: [u8], opts: ParseOptions) -> Mt940TagIter {
+    Mt940TagIter {
+        pos: 0u64,
+        end: data.len(),
+        line: 1u64,
+        opts: opts,
+        seen_any_tag: false,
+    }
+}
+
+/// Advance `it` to the next `:TAG:VALUE` field (0 heap allocations).
+///
+/// Leading bank header/preamble lines before the first tag are skipped (validating
+/// the SWIFT charset in strict mode). Multi-line field values (such as `:86:` or
+/// `:61:` supplementary details) continue until the next line starting with
+/// `:<alnum>+:` (or a `-` separator in lenient mode).
+pub fn Mt940TagIter.next(mut it: Mt940TagIter, data: [u8]) -> Option<TagSpan> fails { Mt940Error } {
+    let end: u64 = it.end
+    let p: u64 = it.pos
+    let line: u64 = it.line
+
+    // Skip preamble lines before the first tag (or separator lines in lenient mode).
+    while p < end {
+        let (line_end, next_p): (u64, u64) = scan_line_bounds(data, p, end)
+        if match_line_tag(data, p, line_end) is .Some((tag_end, val_start)) {
+            let tag_span: Span = Span.new(p + 1u64, tag_end)
+            let kind: TagKind = classify_tag_bytes(data[tag_span.start..tag_span.end])
+            let field_start: u64 = p
+            let field_line: u64 = line
+            let val_end: u64 = line_end
+            let cur_p: u64 = next_p
+            let cur_line: u64 = line + 1u64
+
+            // Advance across continuation lines until next `:<alnum>+:` line or EOF.
+            while cur_p < end {
+                let (c_end, c_next): (u64, u64) = scan_line_bounds(data, cur_p, end)
+                if match_line_tag(data, cur_p, c_end) is .Some(_) {
+                    break
+                }
+                if it.opts.allow_message_separators && is_message_separator_line(data, cur_p, c_end) {
+                    // For non-:86: tags, a `-` line ends the message cleanly.
+                    // For :86:, peek ahead: if followed by :20: or EOF, treat as message end.
+                    if !(kind is .Tag86) {
+                        cur_p = c_next
+                        cur_line += 1u64
+                        break
+                    }
+                    if c_next >= end {
+                        cur_p = c_next
+                        cur_line += 1u64
+                        break
+                    }
+                    let (peek_end, _): (u64, u64) = scan_line_bounds(data, c_next, end)
+                    if match_line_tag(data, c_next, peek_end) is .Some((pt_end, _)) {
+                        if classify_tag_bytes(data[c_next + 1u64..pt_end]) is .Tag20 {
+                            cur_p = c_next
+                            cur_line += 1u64
+                            break
+                        }
+                    }
+                }
+                val_end = c_end
+                cur_p = c_next
+                cur_line += 1u64
+            }
+
+            if it.opts.strict_swift_charset {
+                validate_swift_range(data, val_start, val_end, field_line, kind)?
+            }
+            let trimmed: Span = trim_ascii_span(data, val_start, val_end)
+            it.pos = cur_p
+            it.line = cur_line
+            it.seen_any_tag = true
+            return .Some(TagSpan {
+                kind: kind,
+                tag: tag_span,
+                value: trimmed,
+                full: Span.new(field_start, cur_p),
+                line: field_line,
+            })
+        }
+
+        // Non-tag line before the first tag (or skipped separator in lenient mode).
+        if !it.seen_any_tag {
+            if it.opts.strict_swift_charset {
+                validate_swift_range(data, p, line_end, line, .None)?
+            }
+            p = next_p
+            line += 1u64
+        } else if it.opts.allow_message_separators && (is_message_separator_line(data, p, line_end) || trim_ascii_span(data, p, line_end).is_empty()) {
+            p = next_p
+            line += 1u64
+        } else {
+            if it.opts.strict_swift_charset {
+                validate_swift_range(data, p, line_end, line, .None)?
+            }
+            p = next_p
+            line += 1u64
+        }
+    }
+
+    it.pos = p
+    it.line = line
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc Field Decoders (:28C:, :60F/M:, :61:, :62F/M:, :64:, :65:, :86:)
+// ---------------------------------------------------------------------------
+
+/// Parse 2 ASCII digits at `data[at..at+2]` into a `u8`.
+@inline(always)
+priv fn parse_u8_2(data: [u8], at: u64, line: u64, tag: TagKind) -> u8 fails { Mt940Error } {
+    let b0: u8 = data[at]
+    let b1: u8 = data[at + 1u64]
+    if !is_ascii_digit(b0) || !is_ascii_digit(b1) {
+        fail Mt940Error.new(.InvalidDate, at, line, tag)
+    }
+    (b0 - 0x30u8) * 10u8 + (b1 - 0x30u8)
+}
+
+/// Parse a 6-digit SWIFT `YYMMDD` date at `data[at..at+6]`.
+@inline
+pub fn parse_date_at(data: [u8], at: u64, end: u64, line: u64, tag: TagKind) -> Date fails { Mt940Error } {
+    if at + 6u64 > end {
+        fail Mt940Error.new(.InvalidDate, at, line, tag)
+    }
+    let yy: u8 = parse_u8_2(data, at, line, tag)?
+    let mm: u8 = parse_u8_2(data, at + 2u64, line, tag)?
+    let dd: u8 = parse_u8_2(data, at + 4u64, line, tag)?
+    let year: u16 = 2000u16 + yy.to_u16()
+    if !Date.is_valid(year, mm, dd) {
+        fail Mt940Error.new(.InvalidDate, at, line, tag)
+    }
+    Date { year: year, month: mm, day: dd }
+}
+
+/// Parse a SWIFT comma-decimal amount in `data[start..end]` (`1..=15` bytes,
+/// digits plus exactly one `','`).
+@inline
+pub fn parse_amount_range(
+    data: [u8],
+    start: u64,
+    end: u64,
+    line: u64,
+    tag: TagKind,
+) -> Amount fails { Mt940Error } {
+    let n: u64 = if end >= start { end - start } else { 0u64 }
+    if n == 0u64 || n > 15u64 {
+        fail Mt940Error.new(.InvalidAmount, start, line, tag)
+    }
+    let p: u64 = start
+    let seen_comma: bool = false
+    let mantissa: u64 = 0u64
+    let digits: u64 = 0u64
+    let scale: u8 = 0u8
+    while p < end {
+        let b: u8 = data[p]
+        if b == 0x2Cu8 {
+            if seen_comma {
+                fail Mt940Error.new(.InvalidAmount, p, line, tag)
+            }
+            seen_comma = true
+        } else if is_ascii_digit(b) {
+            let d: u64 = (b - 0x30u8).to_u64()
+            if mantissa > 922337203685477580u64 {
+                fail Mt940Error.new(.InvalidAmount, p, line, tag)
+            }
+            mantissa = mantissa * 10u64 + d
+            digits += 1u64
+            if seen_comma {
+                scale += 1u8
+            }
+        } else {
+            fail Mt940Error.new(.InvalidAmount, p, line, tag)
+        }
+        p += 1u64
+    }
+    if !seen_comma || digits == 0u64 {
+        fail Mt940Error.new(.InvalidAmount, start, line, tag)
+    }
+    Amount { mantissa: mantissa, scale: scale }
+}
+
+/// Zero-allocation view of `:28:` / `:28C:` (`statement_no[/sequence_no]`).
+@derive(Copy, Eq, Show)
+pub struct StatementNoView {
+    pub statement_no: u32
+    pub sequence_no: Option<u32>
+    pub raw_statement: Span
+    pub raw_sequence: Option<Span>
+}
+
+/// Parse digits `data[s..e]` (1..=5 ASCII digits) into `u32`.
+@inline
+priv fn parse_u32_digits(data: [u8], s: u64, e: u64, min_len: u64, max_len: u64, line: u64, tag: TagKind) -> u32 fails { Mt940Error } {
+    let n: u64 = if e >= s { e - s } else { 0u64 }
+    if n < min_len || n > max_len {
+        fail Mt940Error.new(.InvalidStatementNo, s, line, tag)
+    }
+    let acc: u32 = 0u32
+    let p: u64 = s
+    while p < e {
+        let b: u8 = data[p]
+        if !is_ascii_digit(b) {
+            fail Mt940Error.new(.InvalidStatementNo, p, line, tag)
+        }
+        acc = acc * 10u32 + (b - 0x30u8).to_u32()
+        p += 1u64
+    }
+    acc
+}
+
+/// Parse `:28:` / `:28C:` value span with 0 heap allocations.
+pub fn parse_statement_no_span(
+    data: [u8],
+    val: Span,
+    line: u64,
+    tag: TagKind,
+) -> StatementNoView fails { Mt940Error } {
+    if val.is_empty() {
+        fail Mt940Error.new(.InvalidStatementNo, val.start, line, tag)
+    }
+    let slash: u64 = std.bytes.find_byte(data, val.start, val.end, 0x2Fu8)
+    if slash >= val.end {
+        let sn: u32 = parse_u32_digits(data, val.start, val.end, 1u64, 5u64, line, tag)?
+        return StatementNoView {
+            statement_no: sn,
+            sequence_no: .None,
+            raw_statement: val,
+            raw_sequence: .None,
+        }
+    }
+    let sn: u32 = parse_u32_digits(data, val.start, slash, 1u64, 5u64, line, tag)?
+    let seq_start: u64 = slash + 1u64
+    let seq_len: u64 = val.end - seq_start
+    if seq_len == 0u64 {
+        // Matches `sequence_no = { ASCII_DIGIT{0, 5} }` in mt940.pest
+        return StatementNoView {
+            statement_no: sn,
+            sequence_no: .Some(0u32),
+            raw_statement: Span.new(val.start, slash),
+            raw_sequence: .Some(Span.new(seq_start, val.end)),
+        }
+    }
+    let qn: u32 = parse_u32_digits(data, seq_start, val.end, 1u64, 5u64, line, tag)?
+    StatementNoView {
+        statement_no: sn,
+        sequence_no: .Some(qn),
+        raw_statement: Span.new(val.start, slash),
+        raw_sequence: .Some(Span.new(seq_start, val.end)),
+    }
+}
+
+/// Parse `:60F:` / `:60M:` / `:62F:` / `:62M:` balance value span (0 heap allocs).
+pub fn parse_balance_span(
+    data: [u8],
+    val: Span,
+    kind: BalanceKind,
+    line: u64,
+    tag: TagKind,
+) -> Balance fails { Mt940Error } {
+    // Minimum: 1(D/C) + 6(date) + 3(ccy) + 2(0,) = 12 bytes
+    if val.len() < 12u64 {
+        fail Mt940Error.new(.InvalidFieldFormat, val.start, line, tag)
+    }
+    let s: u64 = val.start
+    let cd_b: u8 = data[s]
+    let cd: CreditDebit = if cd_b == 0x43u8 {
+        .Credit
+    } else if cd_b == 0x44u8 {
+        .Debit
+    } else {
+        fail Mt940Error.new(.InvalidCreditDebit, s, line, tag)
+    }
+    let dt: Date = parse_date_at(data, s + 1u64, val.end, line, tag)?
+    let c0: u8 = data[s + 7u64]
+    let c1: u8 = data[s + 8u64]
+    let c2: u8 = data[s + 9u64]
+    if !is_ascii_alpha(c0) || !is_ascii_alpha(c1) || !is_ascii_alpha(c2) {
+        fail Mt940Error.new(.InvalidCurrency, s + 7u64, line, tag)
+    }
+    let amt: Amount = parse_amount_range(data, s + 10u64, val.end, line, tag)?
+    Balance {
+        kind: kind,
+        credit_debit: cd,
+        date: dt,
+        currency: Currency { b0: c0, b1: c1, b2: c2 },
+        amount: amt,
+    }
+}
+
+/// Parse `:64:` or `:65:` available balance value span (0 heap allocs).
+pub fn parse_available_balance_span(
+    data: [u8],
+    val: Span,
+    line: u64,
+    tag: TagKind,
+) -> AvailableBalance fails { Mt940Error } {
+    let bal: Balance = parse_balance_span(data, val, .Final, line, tag)?
+    AvailableBalance {
+        credit_debit: bal.credit_debit,
+        date: bal.date,
+        currency: bal.currency,
+        amount: bal.amount,
+    }
+}
+
+/// Zero-allocation view of a parsed `:61:` statement line.
+@derive(Eq, Show)
+pub struct TxLineView {
+    pub value_date: Date
+    pub entry_date: Option<EntryDate>
+    pub credit_debit: CreditDebit
+    pub funds_code: Option<u8>
+    pub amount: Amount
+    pub tx_type_prefix: TxTypePrefix
+    pub tx_type_code: TxTypeCode
+    pub customer_ref: Span
+    pub bank_ref: Option<Span>
+    pub supplementary: Option<Span>
+}
+
+/// Find the byte offset of `"//"` inside `data[start..end]`, or `end` if absent.
+@inline
+priv fn find_double_slash(data: [u8], start: u64, end: u64) -> u64 {
+    let p: u64 = start
+    while p + 1u64 < end {
+        let sl: u64 = std.bytes.find_byte(data, p, end, 0x2Fu8)
+        if sl + 1u64 >= end {
+            return end
+        }
+        if data[sl + 1u64] == 0x2Fu8 {
+            return sl
+        }
+        p = sl + 1u64
+    }
+    end
+}
+
+/// Parse `:61:` statement line value span with 0 heap allocations.
+pub fn parse_tx_line_span(
+    data: [u8],
+    val: Span,
+    opts: ParseOptions,
+    line: u64,
+) -> TxLineView fails { Mt940Error } {
+    let s: u64 = val.start
+    let e: u64 = val.end
+    if e < s + 13u64 {
+        fail Mt940Error.new(.InvalidFieldFormat, s, line, .Tag61)
+    }
+
+    // 1. Value date: YYMMDD
+    let value_date: Date = parse_date_at(data, s, e, line, .Tag61)?
+    let p: u64 = s + 6u64
+
+    // 2. Optional entry date: MMDD (4 ASCII digits)
+    let entry_date: Option<EntryDate> = if p + 4u64 <= e
+        && is_ascii_digit(data[p])
+        && is_ascii_digit(data[p + 1u64])
+        && is_ascii_digit(data[p + 2u64])
+        && is_ascii_digit(data[p + 3u64])
+    {
+        let em: u8 = parse_u8_2(data, p, line, .Tag61)?
+        let ed: u8 = parse_u8_2(data, p + 2u64, line, .Tag61)?
+        if !Date.is_valid(value_date.year, em, ed) {
+            fail Mt940Error.new(.InvalidDate, p, line, .Tag61)
+        }
+        p += 4u64
+        .Some(EntryDate { month: em, day: ed })
+    } else {
+        .None
+    }
+
+    // 3. Extended credit/debit indicator: C | D | RC | RD
+    if p >= e {
+        fail Mt940Error.new(.InvalidCreditDebit, p, line, .Tag61)
+    }
+    let cd: CreditDebit = if data[p] == 0x43u8 {
+        p += 1u64
+        .Credit
+    } else if data[p] == 0x44u8 {
+        p += 1u64
+        .Debit
+    } else if data[p] == 0x52u8 && p + 1u64 < e {
+        let next_b: u8 = data[p + 1u64]
+        if next_b == 0x43u8 {
+            p += 2u64
+            .ReverseCredit
+        } else if next_b == 0x44u8 {
+            p += 2u64
+            .ReverseDebit
+        } else {
+            fail Mt940Error.new(.InvalidCreditDebit, p, line, .Tag61)
+        }
+    } else {
+        fail Mt940Error.new(.InvalidCreditDebit, p, line, .Tag61)
+    }
+
+    // 4. Optional single ASCII alpha funds code (e.g. 'R' of EUR, 'K' of DKK)
+    let funds_code: Option<u8> = if p < e && is_ascii_alpha(data[p]) {
+        let fc: u8 = data[p]
+        p += 1u64
+        .Some(fc)
+    } else {
+        .None
+    }
+
+    // 5. Amount: 1..=15 bytes of digits + comma
+    let amt_start: u64 = p
+    while p < e && (is_ascii_digit(data[p]) || data[p] == 0x2Cu8) {
+        p += 1u64
+    }
+    let amt: Amount = parse_amount_range(data, amt_start, p, line, .Tag61)?
+
+    // 6. Transaction type identification code: ('N' | 'F' | optional 'S') + 3 alnum
+    if p + 4u64 > e {
+        fail Mt940Error.new(.InvalidTransactionType, p, line, .Tag61)
+    }
+    let pfx_b: u8 = data[p]
+    let tx_pfx: TxTypePrefix = if pfx_b == 0x4Eu8 {
+        .N
+    } else if pfx_b == 0x46u8 {
+        .F
+    } else if pfx_b == 0x53u8 && opts.allow_s_tx_prefix {
+        .S
+    } else {
+        fail Mt940Error.new(.InvalidTransactionType, p, line, .Tag61)
+    }
+    let t0: u8 = data[p + 1u64]
+    let t1: u8 = data[p + 2u64]
+    let t2: u8 = data[p + 3u64]
+    if !is_ascii_alnum(t0) || !is_ascii_alnum(t1) || !is_ascii_alnum(t2) {
+        fail Mt940Error.new(.InvalidTransactionType, p + 1u64, line, .Tag61)
+    }
+    let tx_code: TxTypeCode = TxTypeCode.from_bytes3(t0, t1, t2)
+    p += 4u64
+
+    // 7. Customer ref (1..=16), optional `//` bank ref (1..=16), optional `\n` supplementary (1..=34)
+    let nl: u64 = std.bytes.find_byte(data, p, e, 0x0Au8)
+    let line1_end: u64 = if nl < e && nl > p && data[nl - 1u64] == 0x0Du8 {
+        nl - 1u64
+    } else {
+        nl
+    }
+    let slash2: u64 = find_double_slash(data, p, line1_end)
+    let cust_span: Span = Span.new(p, slash2)
+    if cust_span.len() == 0u64 || cust_span.len() > 16u64 {
+        fail Mt940Error.new(.InvalidFieldFormat, p, line, .Tag61)
+    }
+    let bank_ref: Option<Span> = if slash2 < line1_end {
+        let br_start: u64 = slash2 + 2u64
+        let br_len: u64 = line1_end - br_start
+        if br_len == 0u64 || br_len > 16u64 {
+            fail Mt940Error.new(.InvalidFieldFormat, br_start, line, .Tag61)
+        }
+        .Some(Span.new(br_start, line1_end))
+    } else {
+        .None
+    }
+
+    let supplementary: Option<Span> = if nl < e {
+        let sup_start: u64 = nl + 1u64
+        let sup_nl: u64 = std.bytes.find_byte(data, sup_start, e, 0x0Au8)
+        if sup_nl < e {
+            fail Mt940Error.new(.InvalidFieldFormat, sup_nl, line + 1u64, .Tag61)
+        }
+        let sup_end: u64 = if e > sup_start && data[e - 1u64] == 0x0Du8 { e - 1u64 } else { e }
+        let sup_len: u64 = if sup_end >= sup_start { sup_end - sup_start } else { 0u64 }
+        if sup_len == 0u64 || sup_len > 34u64 {
+            fail Mt940Error.new(.InvalidFieldFormat, sup_start, line + 1u64, .Tag61)
+        }
+        .Some(Span.new(sup_start, sup_end))
+    } else {
+        .None
+    }
+
+    TxLineView {
+        value_date: value_date,
+        entry_date: entry_date,
+        credit_debit: cd,
+        funds_code: funds_code,
+        amount: amt,
+        tx_type_prefix: tx_pfx,
+        tx_type_code: tx_code,
+        customer_ref: cust_span,
+        bank_ref: bank_ref,
+        supplementary: supplementary,
+    }
+}
+
+/// Validate `:20:` (`1..=16`), `:21:` (`1..=16`), or `:25:` (`1..=35`) length
+/// without newlines (matching `mt940.pest`).
+@inline
+priv fn validate_short_text_tag(
+    data: [u8],
+    val: Span,
+    max_len: u64,
+    line: u64,
+    tag: TagKind,
+) fails { Mt940Error } {
+    let n: u64 = val.len()
+    if n == 0u64 || n > max_len {
+        fail Mt940Error.new(.InvalidFieldFormat, val.start, line, tag)
+    }
+    let _ = data
+}
+
+// ---------------------------------------------------------------------------
+// Tag :86: Structured ZKA / SEPA Zero-Alloc Scanner
+// ---------------------------------------------------------------------------
+
+/// Return `true` when ZKA `:86:` subfield ID `code` (`0..=99`) is recognized.
+/// Matches `mt940 1.1.1`'s exact set (`00, 10, 11, 20..29, 30..35, 38, 60..62, 70..79`),
+/// plus optional `?63` when `allow_63` is `true`.
+@inline
+pub fn is_known_zka_subfield(code: u8, allow_63: bool) -> bool {
+    if code == 0u8 || code == 10u8 || code == 11u8 {
+        return true
+    }
+    if code >= 20u8 && code <= 35u8 {
+        return true
+    }
+    if code == 38u8 {
+        return true
+    }
+    if code >= 60u8 && code <= 62u8 {
+        return true
+    }
+    if code == 63u8 && allow_63 {
+        return true
+    }
+    code >= 70u8 && code <= 79u8
+}
+
+/// Map a known ZKA subfield ID (`0..=99`) to its 0..11 field group index matching
+/// `StructuredInfo86` / `mt940 1.1.1`:
+/// `0:00, 1:10, 2:11, 3:20..29, 4:30, 5:31, 6:32..33, 7:34, 8:35, 9:38, 10:60..63, 11:70..79`.
+/// Returns `255` for unrecognized subfield IDs.
+@inline
+pub fn zka_subfield_group(code: u8, allow_63: bool) -> u8 {
+    if code == 0u8 { return 0u8 }
+    if code == 10u8 { return 1u8 }
+    if code == 11u8 { return 2u8 }
+    if code >= 20u8 && code <= 29u8 { return 3u8 }
+    if code == 30u8 { return 4u8 }
+    if code == 31u8 { return 5u8 }
+    if code == 32u8 || code == 33u8 { return 6u8 }
+    if code == 34u8 { return 7u8 }
+    if code == 35u8 { return 8u8 }
+    if code == 38u8 { return 9u8 }
+    if code >= 60u8 && code <= 62u8 { return 10u8 }
+    if code == 63u8 && allow_63 { return 10u8 }
+    if code >= 70u8 && code <= 79u8 { return 11u8 }
+    255u8
+}
+
+/// Return `true` when `group` (`0..=11`) concatenates repeated subfields rather
+/// than replacing with the last occurrence (exact `mt940 1.1.1` behavior).
+@inline(always)
+priv fn zka_group_is_concat(group: u8) -> bool {
+    group == 2u8 || group == 3u8 || group == 6u8 || group == 9u8 || group == 10u8 || group == 11u8
+}
+
+/// Validate `:86:` SWIFT/ZKA line limits matching `mt940.pest`:
+/// `(!NEWLINE ~ swift_char{1, 65} ~ NEWLINE?){1, 6}` — each non-empty line of
+/// length `L` consumes `ceil(L / 65)` chunks and total chunks must be `<= 6`.
+pub fn validate_tag86_lines(
+    data: [u8],
+    val: Span,
+    opts: ParseOptions,
+    line: u64,
+) -> u64 fails { Mt940Error } {
+    if val.is_empty() {
+        fail Mt940Error.new(.InvalidFieldFormat, val.start, line, .Tag86)
+    }
+    if !opts.strict_tag86_limits {
+        return 1u64
+    }
+    let p: u64 = val.start
+    let e: u64 = val.end
+    let slots: u64 = 0u64
+    let lines: u64 = 0u64
+    while p < e {
+        let nl: u64 = std.bytes.find_byte(data, p, e, 0x0Au8)
+        let lend: u64 = if nl < e && nl > p && data[nl - 1u64] == 0x0Du8 { nl - 1u64 } else { nl }
+        let llen: u64 = if lend >= p { lend - p } else { 0u64 }
+        if llen == 0u64 {
+            fail Mt940Error.new(.Tag86LimitExceeded, p, line + lines, .Tag86)
+        }
+        let line_slots: u64 = (llen + 64u64) / 65u64
+        slots += line_slots
+        lines += 1u64
+        if slots > 6u64 {
+            fail Mt940Error.new(.Tag86LimitExceeded, p, line + lines, .Tag86)
+        }
+        p = if nl < e { nl + 1u64 } else { e }
+    }
+    lines
+}
+
+/// Copy `data[val.start..val.end]` into `dst` stripping `\r` and `\n`.
+/// Returns `.Some(written_len)` if it fits inside `dst`, or `.None` if `dst` is too small.
+@inline
+pub fn flatten_tag86_into(data: [u8], val: Span, mut dst: [u8]) -> Option<u64> {
+    let p: u64 = val.start
+    let e: u64 = val.end
+    let cap: u64 = dst.len()
+    let w: u64 = 0u64
+    while p < e {
+        let b: u8 = data[p]
+        if b != 0x0Au8 && b != 0x0Du8 {
+            if w >= cap {
+                return .None
+            }
+            dst[w] = b
+            w += 1u64
+        }
+        p += 1u64
+    }
+    .Some(w)
+}
+
+/// Zero-allocation view of one ZKA `?DD<value>` subfield inside a flattened `:86:` slice.
+@derive(Copy, Eq, Show)
+pub struct Subfield86View {
+    /// Two-digit subfield code `0..=99` (e.g. `0` for `?00`, `20` for `?20`, `31` for `?31`).
+    pub code: u8
+    /// Span of the subfield value bytes inside the flattened `:86:` buffer.
+    pub value: Span
+}
+
+/// Zero-allocation iterator over `?DD<value>` subfields in a flattened `:86:` buffer.
+@derive(Copy, Eq, Show)
+pub struct Subfield86Iter {
+    pub pos: u64
+    pub end: u64
+}
+
+/// Check whether `flat[0..flen]` starts with a valid structured ZKA header
+/// (`3 digits + '?' + 2 digits`) and every `?DD` delimiter has a non-empty value
+/// (exact `mt940.pest` `information_to_account_owner` rule).
+@inline
+pub fn is_structured_tag86_flat(flat: [u8], flen: u64) -> bool {
+    if flen < 7u64 {
+        return false
+    }
+    if !is_ascii_digit(flat[0u64]) || !is_ascii_digit(flat[1u64]) || !is_ascii_digit(flat[2u64]) {
+        return false
+    }
+    if flat[3u64] != 0x3Fu8 || !is_ascii_digit(flat[4u64]) || !is_ascii_digit(flat[5u64]) {
+        return false
+    }
+    // Verify every subfield has >= 1 byte of value (`tag_86_value = (!("?" ~ DIGIT{2}) ~ swift_char)+`).
+    let p: u64 = 3u64
+    while p < flen {
+        if p + 3u64 > flen || flat[p] != 0x3Fu8 || !is_ascii_digit(flat[p + 1u64]) || !is_ascii_digit(flat[p + 2u64]) {
+            return false
+        }
+        let val_start: u64 = p + 3u64
+        let q: u64 = val_start
+        while q < flen {
+            let nxt: u64 = std.bytes.find_byte(flat, q, flen, 0x3Fu8)
+            if nxt >= flen {
+                q = flen
+                break
+            }
+            if nxt + 2u64 < flen && is_ascii_digit(flat[nxt + 1u64]) && is_ascii_digit(flat[nxt + 2u64]) {
+                q = nxt
+                break
+            }
+            q = nxt + 1u64
+        }
+        if q == val_start {
+            return false
+        }
+        p = q
+    }
+    true
+}
+
+/// Construct a [[Subfield86Iter]] over `flat[0..flen]` if it is structured ZKA `:86:`.
+/// Returns `.Some((tx_code_3bytes, iter))` or `.None` if plain text.
+pub fn Subfield86Iter.from_flat(flat: [u8], flen: u64) -> Option<([u8; 3], Subfield86Iter)> {
+    if !is_structured_tag86_flat(flat, flen) {
+        return .None
+    }
+    let code3: [u8; 3] = [flat[0u64], flat[1u64], flat[2u64]]
+    .Some((code3, Subfield86Iter { pos: 3u64, end: flen }))
+}
+
+/// Advance `it` to the next `?DD<value>` subfield (0 heap allocations).
+pub fn Subfield86Iter.next(mut it: Subfield86Iter, flat: [u8]) -> Option<Subfield86View> {
+    let p: u64 = it.pos
+    let end: u64 = it.end
+    if p + 3u64 >= end || flat[p] != 0x3Fu8 {
+        it.pos = end
+        return .None
+    }
+    let code: u8 = (flat[p + 1u64] - 0x30u8) * 10u8 + (flat[p + 2u64] - 0x30u8)
+    let val_start: u64 = p + 3u64
+    let q: u64 = val_start
+    while q < end {
+        let nxt: u64 = std.bytes.find_byte(flat, q, end, 0x3Fu8)
+        if nxt >= end {
+            q = end
+            break
+        }
+        if nxt + 2u64 < end && is_ascii_digit(flat[nxt + 1u64]) && is_ascii_digit(flat[nxt + 2u64]) {
+            q = nxt
+            break
+        }
+        q = nxt + 1u64
+    }
+    it.pos = q
+    .Some(Subfield86View { code: code, value: Span.new(val_start, q) })
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc SEPA Remittance Tag Iterator (`EREF+`, `MREF+`, `CRED+`, `SVWZ+`, ...)
+// ---------------------------------------------------------------------------
+
+/// Recognized SEPA structured remittance tags embedded inside `:86:` purpose text.
+@derive(Copy, Eq, Show)
+pub enum SepaTagKind {
+    Eref
+    Mref
+    Cred
+    Svwz
+    Kref
+    Abwa
+    Abwe
+}
+
+/// Zero-allocation view of one SEPA tag (`EREF+...`, `SVWZ+...`, etc.).
+@derive(Copy, Eq, Show)
+pub struct SepaTagView {
+    pub kind: SepaTagKind
+    pub value: Span
+}
+
+/// Match a 5-byte SEPA tag prefix (`XXXX+`) at `buf[p..p+5]`.
+@inline
+priv fn match_sepa_prefix(buf: [u8], p: u64, end: u64) -> Option<SepaTagKind> {
+    if p + 5u64 > end || buf[p + 4u64] != 0x2Bu8 {
+        return .None
+    }
+    let k: u32 = (buf[p].to_u32() << 24u32)
+        | (buf[p + 1u64].to_u32() << 16u32)
+        | (buf[p + 2u64].to_u32() << 8u32)
+        | buf[p + 3u64].to_u32()
+    match k {
+        0x45524546u32 => .Some(.Eref),
+        0x4D524546u32 => .Some(.Mref),
+        0x43524544u32 => .Some(.Cred),
+        0x5356575Au32 => .Some(.Svwz),
+        0x4B524546u32 => .Some(.Kref),
+        0x41425741u32 => .Some(.Abwa),
+        0x41425745u32 => .Some(.Abwe),
+        _ => .None,
+    }
+}
+
+/// Zero-allocation iterator extracting `EREF+`, `MREF+`, `CRED+`, `SVWZ+`, `KREF+`,
+/// `ABWA+`, and `ABWE+` segments from a `:86:` purpose byte slice.
+@derive(Copy, Eq, Show)
+pub struct SepaTagIter {
+    pub pos: u64
+    pub end: u64
+}
+
+/// Construct a [[SepaTagIter]] over `purpose`.
+pub fn SepaTagIter.new(purpose: [u8]) -> SepaTagIter {
+    SepaTagIter { pos: 0u64, end: purpose.len() }
+}
+
+/// Advance `it` to the next SEPA structured tag (0 heap allocations).
+pub fn SepaTagIter.next(mut it: SepaTagIter, buf: [u8]) -> Option<SepaTagView> {
+    let p: u64 = it.pos
+    let end: u64 = it.end
+    // Find the start of the next known `XXXX+` prefix via SIMD scan for '+'.
+    let found_kind: Option<SepaTagKind> = .None
+    let val_start: u64 = end
+    let scan: u64 = p
+    while scan < end {
+        let plus: u64 = std.bytes.find_byte(buf, scan, end, 0x2Bu8)
+        if plus >= end {
+            it.pos = end
+            return .None
+        }
+        if plus >= 4u64 && plus - 4u64 >= p {
+            if match_sepa_prefix(buf, plus - 4u64, end) is .Some(kind) {
+                found_kind = .Some(kind)
+                val_start = plus + 1u64
+                break
+            }
+        }
+        scan = plus + 1u64
+    }
+    let .Some(kind) = found_kind else {
+        it.pos = end
+        return .None
+    }
+    // Find the next known `XXXX+` prefix after `val_start` to terminate this value.
+    let val_end: u64 = end
+    let next_pos: u64 = end
+    let s2: u64 = val_start
+    while s2 < end {
+        let plus2: u64 = std.bytes.find_byte(buf, s2, end, 0x2Bu8)
+        if plus2 >= end {
+            break
+        }
+        if plus2 >= 4u64 && plus2 - 4u64 >= val_start {
+            if match_sepa_prefix(buf, plus2 - 4u64, end) is .Some(_) {
+                val_end = plus2 - 4u64
+                next_pos = val_end
+                break
+            }
+        }
+        s2 = plus2 + 1u64
+    }
+    // Trim trailing spaces on the value segment (SEPA pads fields between tags).
+    let trimmed_end: u64 = val_end
+    while trimmed_end > val_start && buf[trimmed_end - 1u64] == 0x20u8 {
+        trimmed_end -= 1u64
+    }
+    it.pos = next_pos
+    .Some(SepaTagView { kind: kind, value: Span.new(val_start, trimmed_end) })
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc Statement Event Stream (`Mt940Stream`, `@derive(Copy)`)
+// ---------------------------------------------------------------------------
+
+/// Internal finite state machine tracking legal SWIFT MT940 tag transitions
+/// (matching `mt940 1.1.1`'s `Message::from_fields` transition table).
+@derive(Copy, Eq, Show)
+priv enum StreamState {
+    Start
+    After20
+    After21
+    After25
+    After28
+    After60
+    After60Info86
+    After61
+    AfterTx86
+    After62
+    After64
+    After65
+    AfterMsg86
+    Done
+}
+
+/// Zero-allocation parsed event emitted by [[Mt940Stream]].
+@derive(Eq, Show)
+pub enum Mt940Event {
+    /// Start of a new MT940 message (`:20:` transaction reference).
+    StatementStart { tx_ref: Span }
+    /// Optional `:21:` related reference.
+    RelatedRef { span: Span }
+    /// `:25:` account identification.
+    AccountId { span: Span }
+    /// `:28:` / `:28C:` statement and optional sequence number.
+    StatementNumber { view: StatementNoView }
+    /// `:60F:` / `:60M:` opening balance.
+    OpeningBalance { balance: Balance }
+    /// `:61:` transaction line.
+    Transaction { tx: TxLineView }
+    /// `:86:` associated with the preceding `:61:` transaction.
+    TxInfo86 { raw: Span, is_structured: bool, tx_code: [u8; 3] }
+    /// `:62F:` / `:62M:` closing balance.
+    ClosingBalance { balance: Balance }
+    /// Optional `:64:` closing available balance.
+    ClosingAvailableBalance { balance: AvailableBalance }
+    /// Optional `:65:` forward available balance.
+    ForwardAvailableBalance { balance: AvailableBalance }
+    /// Message-level `:86:` appearing after `:62F/M:`, `:64:`, or `:65:`.
+    MessageInfo86 { raw: Span, is_structured: bool, tx_code: [u8; 3] }
+    /// End of the current MT940 statement (emitted before the next `:20:` or at EOF).
+    StatementEnd
+}
+
+/// Zero-allocation streaming MT940 parser yielding typed [[Mt940Event]]s across
+/// any number of concatenated MT940 statements in a single buffer.
+@derive(Copy, Eq, Show)
+pub struct Mt940Stream {
+    pub tags: Mt940TagIter
+    priv state: StreamState
+    priv has_buffered_20: bool
+    priv seen_stmt: bool
+    priv buffered_20_val: Span
+}
+
+/// Construct a strict [[Mt940Stream]] over `data`.
+pub fn Mt940Stream.new(data: [u8]) -> Mt940Stream {
+    Mt940Stream {
+        tags: Mt940TagIter.new(data),
+        state: .Start,
+        has_buffered_20: false,
+        seen_stmt: false,
+        buffered_20_val: Span.empty(0u64),
+    }
+}
+
+/// Construct an [[Mt940Stream]] over `data` with custom [[ParseOptions]].
+pub fn Mt940Stream.with_options(data: [u8], opts: ParseOptions) -> Mt940Stream {
+    Mt940Stream {
+        tags: Mt940TagIter.with_options(data, opts),
+        state: .Start,
+        has_buffered_20: false,
+        seen_stmt: false,
+        buffered_20_val: Span.empty(0u64),
+    }
+}
+
+/// Return `true` when `st` represents a completed statement (has already seen `:62F/M:`).
+@inline(always)
+priv fn state_is_complete(st: StreamState) -> bool {
+    match st {
+        .After62 | .After64 | .After65 | .AfterMsg86 => true,
+        _ => false,
+    }
+}
+
+/// Determine whether a `:86:` value span is structured ZKA (`(true, tx_code3)`) or
+/// plain (`(false, [0, 0, 0])`), validating limits and subfield IDs according to `opts`.
+/// Uses only stack memory (`[u8; 512]`), 0 heap allocations.
+priv fn inspect_tag86_span(
+    data: [u8],
+    val: Span,
+    opts: ParseOptions,
+    line: u64,
+) -> (bool, [u8; 3]) fails { Mt940Error } {
+    let _ = validate_tag86_lines(data, val, opts, line)?
+    let flat: [u8; 512] = [0u8; 512]
+    let .Some(flen) = flatten_tag86_into(data, val, mut flat) else {
+        return (false, [0u8, 0u8, 0u8])
+    }
+    let .Some((code3, sit)) = Subfield86Iter.from_flat(flat, flen) else {
+        return (false, [0u8, 0u8, 0u8])
+    }
+    if opts.strict_subfields {
+        loop {
+            let .Some(sf) = sit.next(flat) else { break }
+            if !is_known_zka_subfield(sf.code, opts.allow_subfield_63) {
+                fail Mt940Error.new(.UnknownSubfield, val.start, line, .Tag86)
+            }
+        }
+    }
+    (true, code3)
+}
+
+/// Return the missing mandatory tag for an incomplete state.
+@inline
+priv fn missing_tag_for_state(st: StreamState) -> TagKind {
+    match st {
+        .Start => .Tag20,
+        .After20 | .After21 => .Tag25,
+        .After25 => .Tag28C,
+        .After28 => .Tag60F,
+        _ => .Tag62F,
+    }
+}
+
+/// Advance `stream` to the next [[Mt940Event]] (0 heap allocations).
+pub fn Mt940Stream.next(mut stream: Mt940Stream, data: [u8]) -> Option<Mt940Event> fails { Mt940Error } {
+    if stream.state is .Done {
+        return .None
+    }
+
+    // If a `:20:` tag was buffered while emitting `StatementEnd` for the prior statement,
+    // immediately open the new statement now.
+    if stream.has_buffered_20 {
+        stream.has_buffered_20 = false
+        stream.state = .After20
+        stream.seen_stmt = true
+        return .Some(.StatementStart { tx_ref: stream.buffered_20_val })
+    }
+
+    loop {
+        let .Some(ts) = stream.tags.next(data)? else {
+            if stream.state is .Start {
+                if !stream.seen_stmt {
+                    fail Mt940Error.new(.MissingRequiredTag, 0u64, 1u64, .Tag20)
+                }
+                stream.state = .Done
+                return .None
+            }
+            if !state_is_complete(stream.state) {
+                let req: TagKind = missing_tag_for_state(stream.state)
+                fail Mt940Error.new(.MissingRequiredTag, data.len(), stream.tags.line, req)
+            }
+            stream.state = .Done
+            return .Some(.StatementEnd)
+        }
+
+        if ts.kind is .Unknown {
+            fail Mt940Error.new(.UnknownTag, ts.tag.start, ts.line, .Unknown)
+        }
+
+        // `:20:` always starts a new statement.
+        if ts.kind is .Tag20 {
+            if stream.state is .Start {
+                validate_short_text_tag(data, ts.value, 16u64, ts.line, .Tag20)?
+                stream.state = .After20
+                stream.seen_stmt = true
+                return .Some(.StatementStart { tx_ref: ts.value })
+            }
+            if !state_is_complete(stream.state) {
+                let req: TagKind = missing_tag_for_state(stream.state)
+                fail Mt940Error.new(.MissingRequiredTag, ts.full.start, ts.line, req)
+            }
+            validate_short_text_tag(data, ts.value, 16u64, ts.line, .Tag20)?
+            stream.has_buffered_20 = true
+            stream.buffered_20_val = ts.value
+            return .Some(.StatementEnd)
+        }
+
+        match stream.state {
+            .Start => {
+                fail Mt940Error.new(.MissingRequiredTag, ts.full.start, ts.line, .Tag20)
+            }
+            .After20 => {
+                match ts.kind {
+                    .Tag21 => {
+                        validate_short_text_tag(data, ts.value, 16u64, ts.line, .Tag21)?
+                        stream.state = .After21
+                        return .Some(.RelatedRef { span: ts.value })
+                    }
+                    .Tag25 => {
+                        validate_short_text_tag(data, ts.value, 35u64, ts.line, .Tag25)?
+                        stream.state = .After25
+                        return .Some(.AccountId { span: ts.value })
+                    }
+                    _ => fail Mt940Error.new(.UnexpectedTag, ts.full.start, ts.line, ts.kind),
+                }
+            }
+            .After21 => {
+                if ts.kind is .Tag25 {
+                    validate_short_text_tag(data, ts.value, 35u64, ts.line, .Tag25)?
+                    stream.state = .After25
+                    return .Some(.AccountId { span: ts.value })
+                }
+                fail Mt940Error.new(.UnexpectedTag, ts.full.start, ts.line, ts.kind)
+            }
+            .After25 => {
+                if ts.kind is .Tag28 || ts.kind is .Tag28C {
+                    let sn: StatementNoView = parse_statement_no_span(data, ts.value, ts.line, ts.kind)?
+                    stream.state = .After28
+                    return .Some(.StatementNumber { view: sn })
+                }
+                fail Mt940Error.new(.UnexpectedTag, ts.full.start, ts.line, ts.kind)
+            }
+            .After28 => {
+                match ts.kind {
+                    .Tag60F => {
+                        let bal: Balance = parse_balance_span(data, ts.value, .Final, ts.line, .Tag60F)?
+                        stream.state = .After60
+                        return .Some(.OpeningBalance { balance: bal })
+                    }
+                    .Tag60M => {
+                        let bal: Balance = parse_balance_span(data, ts.value, .Intermediate, ts.line, .Tag60M)?
+                        stream.state = .After60
+                        return .Some(.OpeningBalance { balance: bal })
+                    }
+                    _ => fail Mt940Error.new(.UnexpectedTag, ts.full.start, ts.line, ts.kind),
+                }
+            }
+            .After60 | .After60Info86 => {
+                match ts.kind {
+                    .Tag86 => {
+                        // Validated and ignored (matching mt940 1.1.1 header :86: after :60F/M:).
+                        let _ = inspect_tag86_span(data, ts.value, stream.tags.opts, ts.line)?
+                        stream.state = .After60Info86
+                    }
+                    .Tag61 => {
+                        let tx: TxLineView = parse_tx_line_span(data, ts.value, stream.tags.opts, ts.line)?
+                        stream.state = .After61
+                        return .Some(.Transaction { tx: tx })
+                    }
+                    .Tag62F => {
+                        let bal: Balance = parse_balance_span(data, ts.value, .Final, ts.line, .Tag62F)?
+                        stream.state = .After62
+                        return .Some(.ClosingBalance { balance: bal })
+                    }
+                    .Tag62M => {
+                        let bal: Balance = parse_balance_span(data, ts.value, .Intermediate, ts.line, .Tag62M)?
+                        stream.state = .After62
+                        return .Some(.ClosingBalance { balance: bal })
+                    }
+                    _ => fail Mt940Error.new(.UnexpectedTag, ts.full.start, ts.line, ts.kind),
+                }
+            }
+            .After61 | .AfterTx86 => {
+                match ts.kind {
+                    .Tag61 => {
+                        let tx: TxLineView = parse_tx_line_span(data, ts.value, stream.tags.opts, ts.line)?
+                        stream.state = .After61
+                        return .Some(.Transaction { tx: tx })
+                    }
+                    .Tag86 => {
+                        let (is_s, c3): (bool, [u8; 3]) = inspect_tag86_span(data, ts.value, stream.tags.opts, ts.line)?
+                        stream.state = .AfterTx86
+                        return .Some(.TxInfo86 { raw: ts.value, is_structured: is_s, tx_code: c3 })
+                    }
+                    .Tag62F => {
+                        let bal: Balance = parse_balance_span(data, ts.value, .Final, ts.line, .Tag62F)?
+                        stream.state = .After62
+                        return .Some(.ClosingBalance { balance: bal })
+                    }
+                    .Tag62M => {
+                        let bal: Balance = parse_balance_span(data, ts.value, .Intermediate, ts.line, .Tag62M)?
+                        stream.state = .After62
+                        return .Some(.ClosingBalance { balance: bal })
+                    }
+                    _ => fail Mt940Error.new(.UnexpectedTag, ts.full.start, ts.line, ts.kind),
+                }
+            }
+            .After62 => {
+                match ts.kind {
+                    .Tag64 => {
+                        let ab: AvailableBalance = parse_available_balance_span(data, ts.value, ts.line, .Tag64)?
+                        stream.state = .After64
+                        return .Some(.ClosingAvailableBalance { balance: ab })
+                    }
+                    .Tag65 => {
+                        let ab: AvailableBalance = parse_available_balance_span(data, ts.value, ts.line, .Tag65)?
+                        stream.state = .After65
+                        return .Some(.ForwardAvailableBalance { balance: ab })
+                    }
+                    .Tag86 => {
+                        let (is_s, c3): (bool, [u8; 3]) = inspect_tag86_span(data, ts.value, stream.tags.opts, ts.line)?
+                        stream.state = .AfterMsg86
+                        return .Some(.MessageInfo86 { raw: ts.value, is_structured: is_s, tx_code: c3 })
+                    }
+                    _ => fail Mt940Error.new(.UnexpectedTag, ts.full.start, ts.line, ts.kind),
+                }
+            }
+            .After64 => {
+                match ts.kind {
+                    .Tag65 => {
+                        let ab: AvailableBalance = parse_available_balance_span(data, ts.value, ts.line, .Tag65)?
+                        stream.state = .After65
+                        return .Some(.ForwardAvailableBalance { balance: ab })
+                    }
+                    .Tag86 => {
+                        let (is_s, c3): (bool, [u8; 3]) = inspect_tag86_span(data, ts.value, stream.tags.opts, ts.line)?
+                        stream.state = .AfterMsg86
+                        return .Some(.MessageInfo86 { raw: ts.value, is_structured: is_s, tx_code: c3 })
+                    }
+                    _ => fail Mt940Error.new(.UnexpectedTag, ts.full.start, ts.line, ts.kind),
+                }
+            }
+            .After65 => {
+                match ts.kind {
+                    .Tag65 => {
+                        let ab: AvailableBalance = parse_available_balance_span(data, ts.value, ts.line, .Tag65)?
+                        stream.state = .After65
+                        return .Some(.ForwardAvailableBalance { balance: ab })
+                    }
+                    .Tag86 => {
+                        let (is_s, c3): (bool, [u8; 3]) = inspect_tag86_span(data, ts.value, stream.tags.opts, ts.line)?
+                        stream.state = .AfterMsg86
+                        return .Some(.MessageInfo86 { raw: ts.value, is_structured: is_s, tx_code: c3 })
+                    }
+                    _ => fail Mt940Error.new(.UnexpectedTag, ts.full.start, ts.line, ts.kind),
+                }
+            }
+            .AfterMsg86 => {
+                match ts.kind {
+                    .Tag86 => {
+                        let (is_s, c3): (bool, [u8; 3]) = inspect_tag86_span(data, ts.value, stream.tags.opts, ts.line)?
+                        stream.state = .AfterMsg86
+                        return .Some(.MessageInfo86 { raw: ts.value, is_structured: is_s, tx_code: c3 })
+                    }
+                    _ => fail Mt940Error.new(.UnexpectedTag, ts.full.start, ts.line, ts.kind),
+                }
+            }
+            .Done => return .None,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc Summary Scanner (`scan_mt940_summary`)
+// ---------------------------------------------------------------------------
+
+/// Aggregate statistics produced in one zero-allocation pass over an MT940 stream.
+@derive(Copy, Eq, Show)
+pub struct Mt940Summary {
+    pub statements: u64
+    pub transactions: u64
+    pub structured_86: u64
+    pub plain_86: u64
+    pub reconciled_statements: u64
+    pub total_credit_cents: i64
+    pub total_debit_cents: i64
+}
+
+/// Scan an MT940 byte stream in one pass with **0 heap allocations**, validating
+/// structure, dates, amounts, and balance reconciliation for every statement.
+pub fn scan_mt940_summary_with_options(data: [u8], opts: ParseOptions) -> Mt940Summary fails { Mt940Error } {
+    if data.is_empty() {
+        fail Mt940Error.new(.EmptyInput, 0u64, 1u64, .None)
+    }
+    if !std.bytes.is_valid_utf8(data) {
+        fail Mt940Error.new(.InvalidUtf8, 0u64, 1u64, .None)
+    }
+    let st: Mt940Stream = Mt940Stream.with_options(data, opts)
+    let stmts: u64 = 0u64
+    let txs: u64 = 0u64
+    let s86: u64 = 0u64
+    let p86: u64 = 0u64
+    let reconciled: u64 = 0u64
+    let tot_cred: i64 = 0i64
+    let tot_deb: i64 = 0i64
+
+    let cur_open: i64 = 0i64
+    let cur_net: i64 = 0i64
+    let cur_close: i64 = 0i64
+    let cur_reconcilable: bool = true
+
+    loop {
+        let .Some(ev) = st.next(data)? else { break }
+        match ev {
+            .StatementStart { .. } => {
+                stmts += 1u64
+                cur_open = 0i64
+                cur_net = 0i64
+                cur_close = 0i64
+                cur_reconcilable = true
+            }
+            .OpeningBalance { balance } => {
+                if balance.amount.scale <= 2u8 {
+                    cur_open = balance.signed_minor_units(2u8)?
+                } else {
+                    cur_reconcilable = false
+                }
+            }
+            .Transaction { tx } => {
+                txs += 1u64
+                if tx.amount.scale <= 2u8 {
+                    let delta: i64 = tx.amount.signed_minor_units(tx.credit_debit, 2u8)?
+                    cur_net += delta
+                    if delta >= 0i64 {
+                        tot_cred += delta
+                    } else {
+                        tot_deb += -delta
+                    }
+                } else {
+                    cur_reconcilable = false
+                }
+            }
+            .TxInfo86 { is_structured, .. } => {
+                if is_structured { s86 += 1u64 } else { p86 += 1u64 }
+            }
+            .MessageInfo86 { is_structured, .. } => {
+                if is_structured { s86 += 1u64 } else { p86 += 1u64 }
+            }
+            .ClosingBalance { balance } => {
+                if balance.amount.scale <= 2u8 {
+                    cur_close = balance.signed_minor_units(2u8)?
+                } else {
+                    cur_reconcilable = false
+                }
+            }
+            .StatementEnd => {
+                if cur_reconcilable && cur_open + cur_net == cur_close {
+                    reconciled += 1u64
+                }
+            }
+            _ => (),
+        }
+    }
+
+    Mt940Summary {
+        statements: stmts,
+        transactions: txs,
+        structured_86: s86,
+        plain_86: p86,
+        reconciled_statements: reconciled,
+        total_credit_cents: tot_cred,
+        total_debit_cents: tot_deb,
+    }
+}
+
+/// Strict zero-allocation summary scan over `data`.
+pub fn scan_mt940_summary(data: [u8]) -> Mt940Summary fails { Mt940Error } {
+    scan_mt940_summary_with_options(data, ParseOptions.strict())?
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc FNV-1a 64-bit Stream Folder (Bit-Exact Parity with `mt940 1.1.1`)
+// ---------------------------------------------------------------------------
+
+/// Fold a [[Balance]] (`:60F/M:` or `:62F/M:`) into `h`.
+@inline
+@overflow(wrap)
+priv fn fnv_fold_balance(h0: u64, bal: Balance) -> u64 {
+    let h: u64 = fnv_mix(h0, if bal.is_intermediate() { 1u64 } else { 0u64 })
+    h = fnv_mix(h, bal.credit_debit.wire_id())
+    h = fnv_mix(h, bal.date.year.to_u64())
+    h = fnv_mix(h, bal.date.month.to_u64())
+    h = fnv_mix(h, bal.date.day.to_u64())
+    h = fnv_fold_bytes3(h, bal.currency.b0, bal.currency.b1, bal.currency.b2)
+    h = fnv_mix(h, bal.amount.mantissa)
+    fnv_mix(h, bal.amount.scale.to_u64())
+}
+
+/// Fold an [[AvailableBalance]] (`:64:` or `:65:`) into `h`.
+@inline
+@overflow(wrap)
+priv fn fnv_fold_avail_balance(h0: u64, bal: AvailableBalance) -> u64 {
+    let h: u64 = fnv_mix(h0, bal.credit_debit.wire_id())
+    h = fnv_mix(h, bal.date.year.to_u64())
+    h = fnv_mix(h, bal.date.month.to_u64())
+    h = fnv_mix(h, bal.date.day.to_u64())
+    h = fnv_fold_bytes3(h, bal.currency.b0, bal.currency.b1, bal.currency.b2)
+    h = fnv_mix(h, bal.amount.mantissa)
+    fnv_mix(h, bal.amount.scale.to_u64())
+}
+
+/// Count normalized bytes in `data[sp.start..sp.end]` where `\r\n` counts as 1 byte (`\n`).
+@inline
+priv fn normalized_lf_len(data: [u8], sp: Span) -> u64 {
+    let p: u64 = sp.start
+    let e: u64 = sp.end
+    let n: u64 = 0u64
+    while p < e {
+        if data[p] == 0x0Du8 && p + 1u64 < e && data[p + 1u64] == 0x0Au8 {
+            p += 1u64
+        } else {
+            n += 1u64
+            p += 1u64
+        }
+    }
+    n
+}
+
+/// Fold normalized bytes of `data[sp.start..sp.end]` (`\r\n` -> `\n`) into `h`.
+@inline
+@overflow(wrap)
+priv fn fnv_fold_normalized_lf(h0: u64, data: [u8], sp: Span) -> u64 {
+    let h: u64 = h0
+    let p: u64 = sp.start
+    let e: u64 = sp.end
+    while p < e {
+        let b: u8 = data[p]
+        if b == 0x0Du8 && p + 1u64 < e && data[p + 1u64] == 0x0Au8 {
+            p += 1u64
+        } else {
+            h = (h ^ b.to_u64()) * FNV_PRIME
+            p += 1u64
+        }
+    }
+    h
+}
+
+/// Fold a structured `:86:` buffer (`flat[0..flen]`) in exact `mt940 1.1.1`
+/// `InformationToAccountOwner::Structured` field order with **0 heap allocations**.
+@overflow(wrap)
+priv fn fnv_fold_structured86_flat(
+    h0: u64,
+    flat: [u8],
+    flen: u64,
+    allow_63: bool,
+) -> u64 {
+    let h: u64 = fnv_mix(h0, 2u64)
+    // transaction_code: 3 bytes (len = 3 + bytes)
+    h = fnv_mix(h, 3u64)
+    h = fnv_fold_bytes3(h, flat[0u64], flat[1u64], flat[2u64])
+
+    // Collect up to 32 subfields on stack (max 390 bytes in strict :86: -> <= 32 subfields).
+    let sf_grp: [u8; 32] = [255u8; 32]
+    let sf_start: [u16; 32] = [0u16; 32]
+    let sf_end: [u16; 32] = [0u16; 32]
+    let sf_count: u64 = 0u64
+    let grp_mask: u16 = 0u16
+
+    let sit: Subfield86Iter = Subfield86Iter { pos: 3u64, end: flen }
+    loop {
+        let .Some(sf) = sit.next(flat) else { break }
+        let g: u8 = zka_subfield_group(sf.code, allow_63)
+        if g < 12u8 && sf_count < 32u64 {
+            sf_grp[sf_count] = g
+            sf_start[sf_count] = sf.value.start.to_u16()
+            sf_end[sf_count] = sf.value.end.to_u16()
+            sf_count += 1u64
+            grp_mask = grp_mask | (1u16 << g.to_u16())
+        }
+    }
+
+    // Fold the 12 optional fields in exact mt940 1.1.1 struct order.
+    let g: u8 = 0u8
+    while g < 12u8 {
+        if (grp_mask & (1u16 << g.to_u16())) == 0u16 {
+            h = fnv_mix(h, 0u64)
+        } else if zka_group_is_concat(g) {
+            // Compute total concatenated length, then fold each matching slice in order.
+            let total_len: u64 = 0u64
+            let k: u64 = 0u64
+            while k < sf_count {
+                if sf_grp[k] == g {
+                    total_len += (sf_end[k] - sf_start[k]).to_u64()
+                }
+                k += 1u64
+            }
+            h = fnv_mix(h, 1u64)
+            h = fnv_mix(h, total_len)
+            let k2: u64 = 0u64
+            while k2 < sf_count {
+                if sf_grp[k2] == g {
+                    let a: u64 = sf_start[k2].to_u64()
+                    let b: u64 = sf_end[k2].to_u64()
+                    h = fnv_fold_slice(h, flat[a..b])
+                }
+                k2 += 1u64
+            }
+        } else {
+            // Single-valued field: last occurrence wins (matching `mt940 1.1.1`).
+            let last_a: u64 = 0u64
+            let last_b: u64 = 0u64
+            let k: u64 = 0u64
+            while k < sf_count {
+                if sf_grp[k] == g {
+                    last_a = sf_start[k].to_u64()
+                    last_b = sf_end[k].to_u64()
+                }
+                k += 1u64
+            }
+            h = fnv_mix(h, 1u64)
+            h = fnv_fold_len_slice(h, flat[last_a..last_b])
+        }
+        g += 1u8
+    }
+    h
+}
+
+/// Stack accumulator for 0, 1, or multiple consecutive `:86:` tags attached to a
+/// transaction or message (matching `mt940 1.1.1` concatenation/replacement rules
+/// with 0 heap allocations).
+priv struct PendingInfo86 {
+    priv mode: u8
+    priv count: u64
+    priv spans: [Span; 8]
+}
+
+@inline
+priv fn PendingInfo86.empty() -> PendingInfo86 {
+    PendingInfo86 {
+        mode: 0u8,
+        count: 0u64,
+        spans: [Span.empty(0u64); 8],
+    }
+}
+
+@inline
+priv fn PendingInfo86.push(mut p: PendingInfo86, raw: Span, is_structured: bool) {
+    if p.mode == 0u8 {
+        p.mode = if is_structured { 2u8 } else { 1u8 }
+        p.spans[0u64] = raw
+        p.count = 1u64
+    } else if p.mode == 1u8 {
+        if is_structured {
+            // Structured replaces previous Plain (matching mt940 1.1.1).
+            p.mode = 2u8
+            p.spans[0u64] = raw
+            p.count = 1u64
+        } else if p.count < 8u64 {
+            p.spans[p.count] = raw
+            p.count += 1u64
+        }
+    }
+    // If already Structured (mode == 2), subsequent :86: tags are ignored (matching mt940 1.1.1).
+}
+
+priv fn PendingInfo86.fold(p: PendingInfo86, h0: u64, data: [u8], allow_63: bool) -> u64 {
+    if p.mode == 0u8 {
+        return fnv_mix(h0, 0u64)
+    }
+    if p.mode == 1u8 {
+        let total_len: u64 = 0u64
+        let i: u64 = 0u64
+        while i < p.count {
+            total_len += normalized_lf_len(data, p.spans[i])
+            i += 1u64
+        }
+        let h: u64 = fnv_mix(h0, 1u64)
+        h = fnv_mix(h, total_len)
+        let j: u64 = 0u64
+        while j < p.count {
+            h = fnv_fold_normalized_lf(h, data, p.spans[j])
+            j += 1u64
+        }
+        return h
+    }
+    let flat: [u8; 512] = [0u8; 512]
+    let .Some(flen) = flatten_tag86_into(data, p.spans[0u64], mut flat) else {
+        return fnv_mix(h0, 0u64)
+    }
+    fnv_fold_structured86_flat(h0, flat, flen, allow_63)
+}
+
+/// Zero-allocation FNV-1a 64-bit stream fold over all SWIFT MT940 statements in
+/// `data`, decoding every tag (`:20:`, `:21:`, `:25:`, `:28C:`, `:60F/M:`, `:61:`,
+/// `:86:` plain & structured ZKA, `:62F/M:`, `:64:`, `:65:`) with bit-for-bit
+/// parity against Rust `mt940::parse_mt940` and **0 heap allocations**.
+///
+/// Returns `(checksum, statement_count, total_transaction_count)`.
+@overflow(wrap)
+pub fn fold_mt940_stream_with_options(
+    data: [u8],
+    init: u64,
+    opts: ParseOptions,
+) -> (u64, u64, u64) fails { Mt940Error } {
+    if data.is_empty() {
+        fail Mt940Error.new(.EmptyInput, 0u64, 1u64, .None)
+    }
+    if !std.bytes.is_valid_utf8(data) {
+        fail Mt940Error.new(.InvalidUtf8, 0u64, 1u64, .None)
+    }
+
+    let st: Mt940Stream = Mt940Stream.with_options(data, opts)
+    let h: u64 = init
+    let stmt_count: u64 = 0u64
+    let total_txs: u64 = 0u64
+    let cur_txs: u64 = 0u64
+    let has_21: bool = false
+    let tx_open: bool = false
+    let tx_info: PendingInfo86 = PendingInfo86.empty()
+    let msg_info: PendingInfo86 = PendingInfo86.empty()
+    let cur_64: Option<AvailableBalance> = .None
+    let cur_65: Option<AvailableBalance> = .None
+
+    loop {
+        let .Some(ev) = st.next(data)? else { break }
+        match ev {
+            .StatementStart { tx_ref } => {
+                stmt_count += 1u64
+                cur_txs = 0u64
+                has_21 = false
+                tx_open = false
+                tx_info = PendingInfo86.empty()
+                msg_info = PendingInfo86.empty()
+                cur_64 = .None
+                cur_65 = .None
+                h = fnv_fold_len_slice(h, tx_ref.slice(data))
+            }
+            .RelatedRef { span } => {
+                has_21 = true
+                h = fnv_mix(h, 1u64)
+                h = fnv_fold_len_slice(h, span.slice(data))
+            }
+            .AccountId { span } => {
+                if !has_21 {
+                    h = fnv_mix(h, 0u64)
+                }
+                h = fnv_fold_len_slice(h, span.slice(data))
+            }
+            .StatementNumber { view } => {
+                h = fnv_fold_len_slice(h, view.raw_statement.slice(data))
+                if view.raw_sequence is .Some(seq_sp) {
+                    h = fnv_mix(h, 1u64)
+                    h = fnv_fold_len_slice(h, seq_sp.slice(data))
+                } else {
+                    h = fnv_mix(h, 0u64)
+                }
+            }
+            .OpeningBalance { balance } => {
+                h = fnv_fold_balance(h, balance)
+            }
+            .Transaction { tx } => {
+                if tx_open {
+                    h = tx_info.fold(h, data, opts.allow_subfield_63)
+                }
+                tx_open = true
+                tx_info = PendingInfo86.empty()
+                cur_txs += 1u64
+                total_txs += 1u64
+
+                h = fnv_mix(h, tx.value_date.year.to_u64())
+                h = fnv_mix(h, tx.value_date.month.to_u64())
+                h = fnv_mix(h, tx.value_date.day.to_u64())
+                if tx.entry_date is .Some(ed) {
+                    h = fnv_mix(h, 1u64)
+                    h = fnv_mix(h, ed.month.to_u64())
+                    h = fnv_mix(h, ed.day.to_u64())
+                } else {
+                    h = fnv_mix(h, 0u64)
+                }
+                h = fnv_mix(h, tx.credit_debit.wire_id())
+                if tx.funds_code is .Some(fc) {
+                    h = fnv_mix(h, 1u64)
+                    h = fnv_mix(h, fc.to_u64())
+                } else {
+                    h = fnv_mix(h, 0u64)
+                }
+                h = fnv_mix(h, tx.amount.mantissa)
+                h = fnv_mix(h, tx.amount.scale.to_u64())
+                let c3: [u8; 3] = tx.tx_type_code.to_bytes3()
+                h = fnv_fold_bytes3(h, c3[0u64], c3[1u64], c3[2u64])
+                h = fnv_fold_len_slice(h, tx.customer_ref.slice(data))
+                if tx.bank_ref is .Some(br) {
+                    h = fnv_mix(h, 1u64)
+                    h = fnv_fold_len_slice(h, br.slice(data))
+                } else {
+                    h = fnv_mix(h, 0u64)
+                }
+                if tx.supplementary is .Some(sup) {
+                    h = fnv_mix(h, 1u64)
+                    h = fnv_fold_len_slice(h, sup.slice(data))
+                } else {
+                    h = fnv_mix(h, 0u64)
+                }
+            }
+            .TxInfo86 { raw, is_structured, .. } => {
+                tx_info.push(raw, is_structured)
+            }
+            .ClosingBalance { balance } => {
+                if tx_open {
+                    h = tx_info.fold(h, data, opts.allow_subfield_63)
+                    tx_open = false
+                }
+                h = fnv_mix(h, cur_txs)
+                h = fnv_fold_balance(h, balance)
+            }
+            .ClosingAvailableBalance { balance } => {
+                cur_64 = .Some(balance)
+            }
+            .ForwardAvailableBalance { balance } => {
+                cur_65 = .Some(balance)
+            }
+            .MessageInfo86 { raw, is_structured, .. } => {
+                msg_info.push(raw, is_structured)
+            }
+            .StatementEnd => {
+                if cur_64 is .Some(ab64) {
+                    h = fnv_mix(h, 1u64)
+                    h = fnv_fold_avail_balance(h, ab64)
+                } else {
+                    h = fnv_mix(h, 0u64)
+                }
+                if cur_65 is .Some(ab65) {
+                    h = fnv_mix(h, 1u64)
+                    h = fnv_fold_avail_balance(h, ab65)
+                } else {
+                    h = fnv_mix(h, 0u64)
+                }
+                h = msg_info.fold(h, data, opts.allow_subfield_63)
+            }
+        }
+    }
+
+    if stmt_count == 0u64 {
+        fail Mt940Error.new(.MissingRequiredTag, 0u64, 1u64, .Tag20)
+    }
+    h = fnv_mix(h, stmt_count)
+    h = fnv_mix(h, total_txs)
+    (h, stmt_count, total_txs)
+}
+
+/// Strict zero-allocation FNV-1a 64-bit stream fold over `data`.
+pub fn fold_mt940_stream(data: [u8], init: u64) -> (u64, u64, u64) fails { Mt940Error } {
+    fold_mt940_stream_with_options(data, init, ParseOptions.strict())?
+}

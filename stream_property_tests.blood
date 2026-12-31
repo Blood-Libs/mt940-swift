@@ -1,0 +1,569 @@
+/// Zero-allocation `@budget(max_heap_allocs: 0)` proofs, `std.Tape` property
+/// tests, streaming-vs-owned differential proofs, and arbitrary-byte zero-trap
+/// fuzz tests for `mt940_swift`.
+namespace mt940_swift
+
+// ---------------------------------------------------------------------------
+// 1. `@budget(max_heap_allocs: 0)` Proofs
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn zero_alloc_tag_iter(doc: [u8]) -> u64 fails { Mt940Error } {
+    let it: Mt940TagIter = Mt940TagIter.new(doc)
+    let acc: u64 = 0u64
+    loop {
+        let .Some(ts) = it.next(doc)? else { break }
+        acc = (acc * 31u64) ^ ts.tag.len() ^ ts.value.len() ^ ts.line
+    }
+    acc
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn zero_alloc_stream_events(doc: [u8]) -> u64 fails { Mt940Error } {
+    let st: Mt940Stream = Mt940Stream.new(doc)
+    let acc: u64 = 0u64
+    loop {
+        let .Some(ev) = st.next(doc)? else { break }
+        match ev {
+            .StatementStart { tx_ref } => acc = (acc * 31u64) ^ tx_ref.len(),
+            .RelatedRef { span } => acc = (acc * 31u64) ^ span.len(),
+            .AccountId { span } => acc = (acc * 31u64) ^ span.len(),
+            .StatementNumber { view } => acc = (acc * 31u64) ^ view.statement_no.to_u64(),
+            .OpeningBalance { balance } => acc = (acc * 31u64) ^ balance.amount.mantissa,
+            .Transaction { tx } => acc = (acc * 31u64) ^ tx.amount.mantissa ^ tx.customer_ref.len(),
+            .TxInfo86 { raw, is_structured, .. } => {
+                acc = (acc * 31u64) ^ raw.len() ^ (if is_structured { 1u64 } else { 0u64 })
+            }
+            .ClosingBalance { balance } => acc = (acc * 31u64) ^ balance.amount.mantissa,
+            .ClosingAvailableBalance { balance } => acc = (acc * 31u64) ^ balance.amount.mantissa,
+            .ForwardAvailableBalance { balance } => acc = (acc * 31u64) ^ balance.amount.mantissa,
+            .MessageInfo86 { raw, .. } => acc = (acc * 31u64) ^ raw.len(),
+            .StatementEnd => acc = (acc * 17u64) ^ 0x99u64,
+        }
+    }
+    acc
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_subfields_and_sepa(flat86: [u8], purpose: [u8]) -> u64 {
+    let total: u64 = 0u64
+    if Subfield86Iter.from_flat(flat86, flat86.len()) is .Some((_, sit)) {
+        let it: Subfield86Iter = sit
+        loop {
+            let .Some(sf) = it.next(flat86) else { break }
+            total += sf.code.to_u64() + sf.value.len()
+        }
+    }
+    let st: SepaTagIter = SepaTagIter.new(purpose)
+    loop {
+        let .Some(tv) = st.next(purpose) else { break }
+        total += tv.value.len()
+    }
+    total
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_summary_and_fold(doc: [u8]) -> (u64, u64, u64) fails { Mt940Error } {
+    let sum: Mt940Summary = scan_mt940_summary(doc)?
+    assert sum.statements == 2u64
+    assert sum.reconciled_statements == 2u64
+    fold_mt940_stream(doc, 0xcbf2_9ce4_8422_2325u64)?
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_slice_writer_stmt() -> u64 fails { Mt940Error } {
+    let dst: [u8; 512] = [0u8; 512]
+    let sw: SliceMt940Writer = SliceMt940Writer.new()
+    let eur: Currency = Currency { b0: 0x45u8, b1: 0x55u8, b2: 0x52u8 }
+    let d: Date = Date { year: 2026u16, month: 9u8, day: 1u8 }
+    sw.write_tag_20(mut dst, "ZEROALLOC01")?
+    sw.write_tag_25(mut dst, "DE89370400440532013000")?
+    sw.write_tag_28c(mut dst, "00001", .Some("001"))?
+    sw.write_balance(
+        mut dst,
+        false,
+        Balance { kind: .Final, credit_debit: .Credit, date: d, currency: eur, amount: Amount.new(50000u64, 2u8) },
+    )?
+    sw.write_tx_line(
+        mut dst,
+        d,
+        .Some(EntryDate { month: 9u8, day: 1u8 }),
+        .Debit,
+        .Some(0x52u8),
+        Amount.new(12500u64, 2u8),
+        .N,
+        .TRF,
+        "REF1",
+        .Some("BK1"),
+        .None,
+    )?
+    sw.write_tag_86_raw(mut dst, "166?00UEBERW?20SVWZ+Zero heap")?
+    sw.write_balance(
+        mut dst,
+        true,
+        Balance { kind: .Final, credit_debit: .Credit, date: d, currency: eur, amount: Amount.new(37500u64, 2u8) },
+    )?
+    sw.written()
+}
+
+priv fn two_stmt_sample() -> str {
+    ":20:BATCH-0001\r\n:21:PREV-0000\r\n:25:DE44500105175407324931\r\n:28C:00001/001\r\n:60F:C260101EUR10000,00\r\n:61:2601020102CR2500,50NTRFINV100//BK100\r\n:86:166?00GUTSCHRIFT?100399?20EREF+E2E-100 ?21SVWZ+Invoice 100?30COBA\r\nDEFFXXX?31DE89370400440532013000?32Example Corp\r\n:61:2601030103DR400,25NDDTMND10//BK101\r\nDIRECT DEBIT FEE\r\n:86:105?00LASTSCHRIFT?100400?20MREF+MND10 ?21CRED+DE98ZZZ09999999999\r\n?22 SVWZ+Utilities?30DEUTDEFFXXX?31DE12500105170648489890?32Utility\r\n GmbH?34000\r\n:62M:C260103EUR12100,25\r\n:64:C260103EUR12000,25\r\n:20:BATCH-0002\r\n:25:DE44500105175407324931\r\n:28C:00001/002\r\n:60M:C260103EUR12100,25\r\n:61:2601040104RCR100,25NRTIREV100//BK102\r\n:86:Plain reversal memo\r\nSecond line of memo\r\n:61:2601040104RDR50,00NRTIREV101//BK103\r\n:62F:C260104EUR12050,00\r\n:64:C260104EUR12050,00\r\n:65:C260105EUR12500,00\r\n:86:End of period notice\r\n"
+}
+
+test "budget_zero_alloc_tag_iter" {
+    let doc: str = two_stmt_sample()
+    assert zero_alloc_tag_iter(doc)? != 0u64
+}
+
+test "budget_zero_alloc_stream_events" {
+    let doc: str = two_stmt_sample()
+    assert zero_alloc_stream_events(doc)? != 0u64
+}
+
+test "budget_zero_alloc_subfields_and_sepa" {
+    let flat86: str = "166?00GUTSCHRIFT?100399?20EREF+E2E-1 SVWZ+Test?30COBADEFFXXX?31DE89370400440532013000"
+    let purpose: str = "EREF+E2E-1 MREF+M-9 CRED+DE98ZZZ00000000001 SVWZ+Payment 2026"
+    assert zero_alloc_subfields_and_sepa(flat86, purpose) > 40u64
+}
+
+test "budget_zero_alloc_summary_and_fold" {
+    let doc: str = two_stmt_sample()
+    let (h, stmts, txs): (u64, u64, u64) = zero_alloc_summary_and_fold(doc)?
+    assert stmts == 2u64
+    assert txs == 4u64
+    assert h != 0u64
+}
+
+test "budget_zero_alloc_slice_writer" {
+    let n: u64 = zero_alloc_slice_writer_stmt()?
+    assert n > 120u64
+}
+
+// ---------------------------------------------------------------------------
+// 2. Differential Oracle: Owned DOM Fold == Zero-Alloc Streaming Fold
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn owned_mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * 0x0100_0000_01b3u64
+}
+
+@overflow(wrap)
+priv fn owned_fold_bytes(h0: u64, bs: [u8]) -> u64 {
+    let h: u64 = h0
+    let i: u64 = 0u64
+    let n: u64 = bs.len()
+    while i < n {
+        h = (h ^ bs[i].to_u64()) * 0x0100_0000_01b3u64
+        i += 1u64
+    }
+    h
+}
+
+@overflow(wrap)
+priv fn owned_fold_len_str(h0: u64, s: str) -> u64 {
+    let bs: [u8] = s
+    let h: u64 = owned_mix(h0, bs.len())
+    owned_fold_bytes(h, bs)
+}
+
+@overflow(wrap)
+priv fn owned_fold_opt_str(h0: u64, opt: Option<str>) -> u64 {
+    if opt is .Some(s) {
+        owned_fold_len_str(owned_mix(h0, 1u64), s)
+    } else {
+        owned_mix(h0, 0u64)
+    }
+}
+
+@overflow(wrap)
+priv fn owned_fold_bal(h0: u64, b: Balance) -> u64 {
+    let h: u64 = owned_mix(h0, if b.is_intermediate() { 1u64 } else { 0u64 })
+    h = owned_mix(h, b.credit_debit.wire_id())
+    h = owned_mix(h, b.date.year.to_u64())
+    h = owned_mix(h, b.date.month.to_u64())
+    h = owned_mix(h, b.date.day.to_u64())
+    h = owned_mix(h, b.currency.b0.to_u64())
+    h = owned_mix(h, b.currency.b1.to_u64())
+    h = owned_mix(h, b.currency.b2.to_u64())
+    h = owned_mix(h, b.amount.mantissa)
+    owned_mix(h, b.amount.scale.to_u64())
+}
+
+@overflow(wrap)
+priv fn owned_fold_avail(h0: u64, b: AvailableBalance) -> u64 {
+    let h: u64 = owned_mix(h0, b.credit_debit.wire_id())
+    h = owned_mix(h, b.date.year.to_u64())
+    h = owned_mix(h, b.date.month.to_u64())
+    h = owned_mix(h, b.date.day.to_u64())
+    h = owned_mix(h, b.currency.b0.to_u64())
+    h = owned_mix(h, b.currency.b1.to_u64())
+    h = owned_mix(h, b.currency.b2.to_u64())
+    h = owned_mix(h, b.amount.mantissa)
+    owned_mix(h, b.amount.scale.to_u64())
+}
+
+@overflow(wrap)
+priv fn owned_fold_info86(h0: u64, info: Option<Info86>) -> u64 {
+    let .Some(v) = info else { return owned_mix(h0, 0u64) }
+    match v {
+        .Plain { text } => owned_fold_len_str(owned_mix(h0, 1u64), text),
+        .Structured { fields } => {
+            let h: u64 = owned_mix(h0, 2u64)
+            h = owned_fold_len_str(h, fields.transaction_code)
+            h = owned_fold_opt_str(h, fields.posting_text)
+            h = owned_fold_opt_str(h, fields.prima_nota)
+            h = owned_fold_opt_str(h, fields.unknown11)
+            h = owned_fold_opt_str(h, fields.purpose)
+            h = owned_fold_opt_str(h, fields.applicant_bin)
+            h = owned_fold_opt_str(h, fields.applicant_iban)
+            h = owned_fold_opt_str(h, fields.applicant_name)
+            h = owned_fold_opt_str(h, fields.return_debit_notes)
+            h = owned_fold_opt_str(h, fields.recipient_name)
+            h = owned_fold_opt_str(h, fields.unknown38)
+            h = owned_fold_opt_str(h, fields.additional_purpose)
+            owned_fold_opt_str(h, fields.unknown70)
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn fold_owned_statements(stmts: Vec<Statement>, init: u64) -> u64 {
+    let h: u64 = init
+    let sc: u64 = stmts.len()
+    let total_txs: u64 = 0u64
+    let i: u64 = 0u64
+    while i < sc {
+        let s: Statement = stmts[i]
+        h = owned_fold_len_str(h, s.transaction_ref)
+        h = owned_fold_opt_str(h, s.related_ref)
+        h = owned_fold_len_str(h, s.account_id)
+        h = owned_fold_len_str(h, s.statement_no.raw_statement)
+        h = owned_fold_opt_str(h, s.statement_no.raw_sequence)
+        h = owned_fold_bal(h, s.opening_balance)
+        let tc: u64 = s.transactions.len()
+        total_txs += tc
+        let j: u64 = 0u64
+        while j < tc {
+            let tx: Transaction = s.transactions[j]
+            h = owned_mix(h, tx.value_date.year.to_u64())
+            h = owned_mix(h, tx.value_date.month.to_u64())
+            h = owned_mix(h, tx.value_date.day.to_u64())
+            if tx.entry_date is .Some(ed) {
+                h = owned_mix(h, 1u64)
+                h = owned_mix(h, ed.month.to_u64())
+                h = owned_mix(h, ed.day.to_u64())
+            } else {
+                h = owned_mix(h, 0u64)
+            }
+            h = owned_mix(h, tx.credit_debit.wire_id())
+            if tx.funds_code is .Some(fc) {
+                h = owned_mix(h, 1u64)
+                h = owned_mix(h, fc.to_u64())
+            } else {
+                h = owned_mix(h, 0u64)
+            }
+            h = owned_mix(h, tx.amount.mantissa)
+            h = owned_mix(h, tx.amount.scale.to_u64())
+            let c3: [u8; 3] = tx.tx_type_code.to_bytes3()
+            h = owned_mix(h, c3[0u64].to_u64())
+            h = owned_mix(h, c3[1u64].to_u64())
+            h = owned_mix(h, c3[2u64].to_u64())
+            h = owned_fold_len_str(h, tx.customer_ref)
+            h = owned_fold_opt_str(h, tx.bank_ref)
+            h = owned_fold_opt_str(h, tx.supplementary)
+            h = owned_fold_info86(h, tx.info_86)
+            j += 1u64
+        }
+        h = owned_mix(h, tc)
+        h = owned_fold_bal(h, s.closing_balance)
+        if s.closing_available_balance is .Some(ab64) {
+            h = owned_mix(h, 1u64)
+            h = owned_fold_avail(h, ab64)
+        } else {
+            h = owned_mix(h, 0u64)
+        }
+        if s.forward_available_balance() is .Some(ab65) {
+            h = owned_mix(h, 1u64)
+            h = owned_fold_avail(h, ab65)
+        } else {
+            h = owned_mix(h, 0u64)
+        }
+        h = owned_fold_info86(h, s.account_owner_info)
+        i += 1u64
+    }
+    h = owned_mix(h, sc)
+    owned_mix(h, total_txs)
+}
+
+test "differential_streaming_fold_matches_owned_dom_fold" {
+    let doc: str = two_stmt_sample()
+    let init: u64 = 0xcbf2_9ce4_8422_2325u64
+    let (h_stream, sc, tc): (u64, u64, u64) = fold_mt940_stream(doc, init)?
+    let owned: Vec<Statement> = parse_mt940_str(doc)?
+    let h_owned: u64 = fold_owned_statements(owned, init)
+    assert sc == 2u64
+    assert tc == 4u64
+    assert h_stream == h_owned
+}
+
+// ---------------------------------------------------------------------------
+// 3. `std.Tape` Property Tests
+// ---------------------------------------------------------------------------
+
+priv fn gen_currency(mut t: std.Tape) -> Currency {
+    match t.pick(4u64) {
+        0u64 => Currency { b0: 0x45u8, b1: 0x55u8, b2: 0x52u8 },
+        1u64 => Currency { b0: 0x55u8, b1: 0x53u8, b2: 0x44u8 },
+        2u64 => Currency { b0: 0x43u8, b1: 0x48u8, b2: 0x46u8 },
+        _ => Currency { b0: 0x47u8, b1: 0x42u8, b2: 0x50u8 },
+    }
+}
+
+priv fn gen_tx_code(mut t: std.Tape) -> TxTypeCode {
+    match t.pick(8u64) {
+        0u64 => .TRF,
+        1u64 => .MSC,
+        2u64 => .DDT,
+        3u64 => .STO,
+        4u64 => .CHG,
+        5u64 => .INT,
+        6u64 => .RTI,
+        _ => .NonStandard { b0: 0x30u8, b1: 0x35u8, b2: 0x31u8 },
+    }
+}
+
+priv fn gen_reconciled_statement(mut t: std.Tape, idx: u64) -> Statement {
+    let ccy: Currency = gen_currency(mut t)
+    let yr: u16 = 2020u16 + t.pick(7u64).to_u16()
+    let mo: u8 = 1u8 + t.pick(12u64).to_u8()
+    let day: u8 = 1u8 + t.pick(28u64).to_u8()
+    let dt: Date = Date { year: yr, month: mo, day: day }
+
+    let open_cents: i64 = (t.pick(500000u64).to_i64()) - 100000i64
+    let open_cd: CreditDebit = if open_cents >= 0i64 { .Credit } else { .Debit }
+    let open_mag: u64 = (if open_cents >= 0i64 { open_cents } else { -open_cents }).to_u64()
+
+    let tx_n: u64 = t.pick(6u64)
+    let txs: Vec<Transaction> = Vec.with_capacity<Transaction>(tx_n)
+    let running: i64 = open_cents
+    let i: u64 = 0u64
+    while i < tx_n {
+        let amt_c: u64 = 1u64 + t.pick(50000u64)
+        let cd: CreditDebit = match t.pick(4u64) {
+            0u64 => .Credit,
+            1u64 => .Debit,
+            2u64 => .ReverseCredit,
+            _ => .ReverseDebit,
+        }
+        let delta: i64 = amt_c.to_i64() * cd.sign()
+        running += delta
+        let has_ed: bool = t.pick(2u64) == 0u64
+        let has_fc: bool = t.pick(2u64) == 0u64
+        let has_br: bool = t.pick(2u64) == 0u64
+        let has_sup: bool = t.pick(3u64) == 0u64
+        let info: Option<Info86> = match t.pick(3u64) {
+            0u64 => .None,
+            1u64 => .Some(.Plain { text: "Payment memo line 1\nLine 2 ref" }),
+            _ => {
+                let s86: StructuredInfo86 = StructuredInfo86.new("166")
+                s86.posting_text = .Some("GUTSCHRIFT")
+                s86.prima_nota = .Some("0399")
+                s86.purpose = .Some("EREF+E2E-123 SVWZ+Prop test purpose")
+                s86.applicant_bin = .Some("COBADEFFXXX")
+                s86.applicant_iban = .Some("DE89370400440532013000")
+                s86.applicant_name = .Some("Example Corp")
+                .Some(.Structured { fields: s86 })
+            }
+        }
+        txs.push(Transaction {
+            value_date: dt,
+            entry_date: if has_ed { .Some(EntryDate { month: mo, day: day }) } else { .None },
+            credit_debit: cd,
+            funds_code: if has_fc { .Some(ccy.b2) } else { .None },
+            amount: Amount.new(amt_c, 2u8),
+            tx_type_prefix: if t.pick(4u64) == 0u64 { .F } else { .N },
+            tx_type_code: gen_tx_code(mut t),
+            customer_ref: "REF-${idx}-${i}",
+            bank_ref: if has_br { .Some("BK-${idx}-${i}") } else { .None },
+            supplementary: if has_sup { .Some("SUPP ${idx}") } else { .None },
+            info_86: info,
+        })
+        i += 1u64
+    }
+
+    let close_cd: CreditDebit = if running >= 0i64 { .Credit } else { .Debit }
+    let close_mag: u64 = (if running >= 0i64 { running } else { -running }).to_u64()
+    let is_mid: bool = t.pick(3u64) == 0u64
+
+    Statement {
+        transaction_ref: "STMT-${idx}",
+        related_ref: if t.pick(2u64) == 0u64 { .Some("REL-${idx}") } else { .None },
+        account_id: "DE44500105175407324931",
+        statement_no: StatementNo {
+            statement_no: (idx + 1u64).to_u32(),
+            sequence_no: if t.pick(2u64) == 0u64 { .Some(1u32) } else { .None },
+            raw_statement: "${idx + 1u64}",
+            raw_sequence: if t.pick(2u64) == 0u64 { .Some("001") } else { .None },
+        },
+        opening_balance: Balance {
+            kind: if is_mid { .Intermediate } else { .Final },
+            credit_debit: open_cd,
+            date: dt,
+            currency: ccy,
+            amount: Amount.new(open_mag, 2u8),
+        },
+        transactions: txs,
+        closing_balance: Balance {
+            kind: if is_mid { .Intermediate } else { .Final },
+            credit_debit: close_cd,
+            date: dt,
+            currency: ccy,
+            amount: Amount.new(close_mag, 2u8),
+        },
+        closing_available_balance: if t.pick(2u64) == 0u64 {
+            .Some(AvailableBalance {
+                credit_debit: close_cd,
+                date: dt,
+                currency: ccy,
+                amount: Amount.new(close_mag, 2u8),
+            })
+        } else {
+            .None
+        },
+        forward_available_balances: [],
+        account_owner_info: if t.pick(3u64) == 0u64 {
+            .Some(.Plain { text: "Footer note ${idx}" })
+        } else {
+            .None
+        },
+    }
+}
+
+test "prop_writer_parser_round_trip_and_reconciliation" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let count: u64 = 1u64 + t.pick(4u64)
+    let expected: Vec<Statement> = Vec.with_capacity<Statement>(count)
+    let w: Mt940Writer = Mt940Writer.with_options(
+        if t.pick(2u64) == 0u64 { WriterOptions.canonical() } else { WriterOptions.lf() },
+    )
+    let i: u64 = 0u64
+    while i < count {
+        let s: Statement = gen_reconciled_statement(mut t, i)
+        // Ensure raw_sequence matches sequence_no consistently for round-trip equality.
+        if s.statement_no.raw_sequence is .Some(_) {
+            s.statement_no.sequence_no = .Some(1u32)
+        } else {
+            s.statement_no.sequence_no = .None
+        }
+        w.write_statement(s)
+        expected.push(move s)
+        i += 1u64
+    }
+    let raw: [u8] = w.view_of()
+    let parsed: Vec<Statement> = parse_mt940(raw)?
+    assert parsed == expected
+
+    // Every generated statement reconciles cleanly AND streaming fold matches owned fold!
+    let k: u64 = 0u64
+    while k < parsed.len() {
+        assert parsed[k].reconcile_balances()?.balanced
+        k += 1u64
+    }
+    let init: u64 = 0xcbf2_9ce4_8422_2325u64
+    let (h_stream, sc, _): (u64, u64, u64) = fold_mt940_stream(raw, init)?
+    assert sc == count
+    assert h_stream == fold_owned_statements(parsed, init)
+
+    let sum: Mt940Summary = scan_mt940_summary(raw)?
+    assert sum.statements == count
+    assert sum.reconciled_statements == count
+}
+
+// ---------------------------------------------------------------------------
+// 4. Zero-Trap Fuzz Tests (Arbitrary Bytes & Truncations)
+// ---------------------------------------------------------------------------
+
+test "fuzz_arbitrary_bytes_zero_traps" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let n: u64 = t.pick(128u64)
+    let buf: Vec<u8> = Vec.with_capacity<u8>(n)
+    let i: u64 = 0u64
+    while i < n {
+        buf.push(t.pick(256u64).to_u8())
+        i += 1u64
+    }
+    let strict_ok: u64 = try {
+        let res: Vec<Statement> = parse_mt940(buf)?
+        res.len()
+    } catch {
+        Mt940Error { .. } => 0u64,
+    }
+    let lenient_ok: u64 = try {
+        let res: Vec<Statement> = parse_mt940_lenient(buf)?
+        res.len()
+    } catch {
+        Mt940Error { .. } => 0u64,
+    }
+    let sum_stmts: u64 = try {
+        let sm: Mt940Summary = scan_mt940_summary(buf)?
+        sm.statements
+    } catch {
+        Mt940Error { .. } => 0u64,
+    }
+    let fold_stmts: u64 = try {
+        let (_, sc, _): (u64, u64, u64) = fold_mt940_stream(buf, 0xcbf2_9ce4_8422_2325u64)?
+        sc
+    } catch {
+        Mt940Error { .. } => 0u64,
+    }
+    assert strict_ok == sum_stmts
+    assert strict_ok == fold_stmts
+    assert lenient_ok >= strict_ok
+}
+
+test "fuzz_mt940_like_mutations_and_truncations_zero_traps" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let base: str = two_stmt_sample()
+    let raw: [u8] = base
+    let cut: u64 = t.pick(raw.len() + 1u64)
+    let slice: [u8] = raw[0u64..cut]
+    let p_count: u64 = try {
+        let res: Vec<Statement> = parse_mt940(slice)?
+        res.len()
+    } catch {
+        Mt940Error { .. } => 0u64,
+    }
+    let f_count: u64 = try {
+        let (_, sc, _): (u64, u64, u64) = fold_mt940_stream(slice, 0xcbf2_9ce4_8422_2325u64)?
+        sc
+    } catch {
+        Mt940Error { .. } => 0u64,
+    }
+    assert p_count == f_count
+
+    // Mutate one random ASCII byte inside a copy and verify owned/stream agreement & zero traps.
+    let copy_v: Vec<u8> = std.bytes.of_str(base)
+    if !copy_v.is_empty() {
+        let idx: u64 = t.pick(copy_v.len())
+        copy_v[idx] = t.pick(128u64).to_u8()
+    }
+    let mp_count: u64 = try {
+        let res: Vec<Statement> = parse_mt940(copy_v)?
+        res.len()
+    } catch {
+        Mt940Error { .. } => 0u64,
+    }
+    let mf_count: u64 = try {
+        let (_, sc, _): (u64, u64, u64) = fold_mt940_stream(copy_v, 0xcbf2_9ce4_8422_2325u64)?
+        sc
+    } catch {
+        Mt940Error { .. } => 0u64,
+    }
+    assert mp_count == mf_count
+    let s: str = std.text.from_utf8_slice(copy_v)?
+    let cleaned: str = sanitize(s)
+    assert cleaned.len() <= s.len() + 64u64
+}

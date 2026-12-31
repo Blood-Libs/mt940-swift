@@ -1,0 +1,935 @@
+/// Exact financial primitives, SWIFT MT940 transaction/statement types, SEPA/ZKA
+/// `:86:` structured fields, and exact balance reconciliation for `mt940_swift`.
+namespace mt940_swift
+
+// ---------------------------------------------------------------------------
+// Calendar Dates
+// ---------------------------------------------------------------------------
+
+/// Calendar date (`YYYY-MM-DD`). SWIFT MT940 encodes 2-digit years `YY` mapped
+/// to `2000 + YY` (matching `mt940 1.1.1`).
+@derive(Copy, Eq, Show)
+pub struct Date {
+    pub year: u16
+    pub month: u8
+    pub day: u8
+}
+
+/// Return `true` when `year` is a Gregorian leap year.
+@inline(always)
+pub fn Date.is_leap_year(year: u16) -> bool {
+    (year % 4u16 == 0u16 && year % 100u16 != 0u16) || (year % 400u16 == 0u16)
+}
+
+/// Return the number of days in `(year, month)`, or `0` for an invalid month.
+@inline(always)
+pub fn Date.days_in_month(year: u16, month: u8) -> u8 {
+    match month {
+        1u8 | 3u8 | 5u8 | 7u8 | 8u8 | 10u8 | 12u8 => 31u8,
+        4u8 | 6u8 | 9u8 | 11u8 => 30u8,
+        2u8 => if Date.is_leap_year(year) { 29u8 } else { 28u8 },
+        _ => 0u8,
+    }
+}
+
+/// Return `true` when `(year, month, day)` is a valid Gregorian calendar date.
+@inline(always)
+pub fn Date.is_valid(year: u16, month: u8, day: u8) -> bool {
+    if month < 1u8 || month > 12u8 || day < 1u8 {
+        return false
+    }
+    day <= Date.days_in_month(year, month)
+}
+
+/// Construct a validated [[Date]], failing with `.InvalidDate` if out of range.
+@inline
+pub fn Date.new(year: u16, month: u8, day: u8) -> Date fails { Mt940Error } {
+    if !Date.is_valid(year, month, day) {
+        fail Mt940Error.new(.InvalidDate, 0u64, 0u64, .None)
+    }
+    Date { year: year, month: month, day: day }
+}
+
+/// Construct a validated [[Date]] from SWIFT 2-digit year `yy` (`0..=99`),
+/// mapped to `2000 + yy`.
+@inline
+pub fn Date.from_yymmdd(yy: u8, month: u8, day: u8) -> Date fails { Mt940Error } {
+    if yy > 99u8 {
+        fail Mt940Error.new(.InvalidDate, 0u64, 0u64, .None)
+    }
+    Date.new(2000u16 + yy.to_u16(), month, day)?
+}
+
+/// Short entry date (`MMDD`) from tag `:61:` without an explicit year.
+@derive(Copy, Eq, Show)
+pub struct EntryDate {
+    pub month: u8
+    pub day: u8
+}
+
+/// Construct a validated [[EntryDate]] (`month` in `1..=12`, `day` in `1..=31`
+/// and valid in `year`).
+@inline
+pub fn EntryDate.new_for_year(year: u16, month: u8, day: u8) -> EntryDate fails { Mt940Error } {
+    if !Date.is_valid(year, month, day) {
+        fail Mt940Error.new(.InvalidDate, 0u64, 0u64, .Tag61)
+    }
+    EntryDate { month: month, day: day }
+}
+
+/// Resolve `ed` into a full [[Date]] using `value_date.year` (exact `mt940 1.1.1`
+/// semantics).
+@inline
+pub fn EntryDate.resolve_year(ed: EntryDate, value_date: Date) -> Date fails { Mt940Error } {
+    Date.new(value_date.year, ed.month, ed.day)?
+}
+
+/// Resolve `ed` into the nearest calendar [[Date]] around `value_date` (handling
+/// Dec/Jan year-boundary rollovers such as `value_date = 2025-12-31, entry = 0102`
+/// -> `2026-01-02`).
+pub fn EntryDate.resolve_nearest_year(ed: EntryDate, value_date: Date) -> Date fails { Mt940Error } {
+    let yr: u16 = if value_date.month == 12u8 && ed.month == 1u8 {
+        value_date.year + 1u16
+    } else if value_date.month == 1u8 && ed.month == 12u8 && value_date.year > 0u16 {
+        value_date.year - 1u16
+    } else {
+        value_date.year
+    }
+    Date.new(yr, ed.month, ed.day)?
+}
+
+// ---------------------------------------------------------------------------
+// Credit / Debit, Balance Kind, Currency, Exact Fixed-Point Amount
+// ---------------------------------------------------------------------------
+
+/// SWIFT MT940 credit/debit mark (`C`, `D`, `RC`, `RD`).
+///
+/// Follows the official SWIFT ISO 15022 convention:
+/// - `Credit` (`"C"`): credit entry (`+amount`).
+/// - `Debit` (`"D"`): debit entry (`-amount`).
+/// - `ReverseCredit` (`"RC"`): reversal of a previous credit = debit effect (`-amount`).
+/// - `ReverseDebit` (`"RD"`): reversal of a previous debit = credit effect (`+amount`).
+///
+/// Note: upstream Rust `mt940 1.1.1` maps wire `"RC"` to `ExtDebitOrCredit::ReverseDebit`
+/// and wire `"RD"` to `ExtDebitOrCredit::ReverseCredit` (naming by cash-flow direction).
+@derive(Copy, Eq, Show)
+pub enum CreditDebit {
+    /// `"C"` — Credit (`+`).
+    Credit
+    /// `"D"` — Debit (`-`).
+    Debit
+    /// `"RC"` — Reversal of Credit (debit effect, `-`).
+    ReverseCredit
+    /// `"RD"` — Reversal of Debit (credit effect, `+`).
+    ReverseDebit
+}
+
+/// Signed balance effect of `cd`: `+1` for `Credit`/`ReverseDebit`, `-1` for
+/// `Debit`/`ReverseCredit`.
+@inline(always)
+pub fn CreditDebit.sign(cd: CreditDebit) -> i64 {
+    match cd {
+        .Credit | .ReverseDebit => 1i64,
+        .Debit | .ReverseCredit => -1i64,
+    }
+}
+
+/// Return `true` when `cd` increases the account balance (`C` or `RD`).
+@inline(always)
+pub fn CreditDebit.is_credit_effect(cd: CreditDebit) -> bool {
+    match cd {
+        .Credit | .ReverseDebit => true,
+        .Debit | .ReverseCredit => false,
+    }
+}
+
+/// Return `true` when `cd` is a reversal marker (`RC` or `RD`).
+@inline(always)
+pub fn CreditDebit.is_reversal(cd: CreditDebit) -> bool {
+    match cd {
+        .ReverseCredit | .ReverseDebit => true,
+        .Credit | .Debit => false,
+    }
+}
+
+/// Return the canonical SWIFT wire code (`"C"`, `"D"`, `"RC"`, `"RD"`).
+pub fn CreditDebit.as_wire_str(cd: CreditDebit) -> str {
+    match cd {
+        .Credit => "C",
+        .Debit => "D",
+        .ReverseCredit => "RC",
+        .ReverseDebit => "RD",
+    }
+}
+
+/// Canonical wire code tag (`1` = `C`, `2` = `D`, `3` = `RC`, `4` = `RD`).
+@inline(always)
+pub fn CreditDebit.wire_id(cd: CreditDebit) -> u64 {
+    match cd {
+        .Credit => 1u64,
+        .Debit => 2u64,
+        .ReverseCredit => 3u64,
+        .ReverseDebit => 4u64,
+    }
+}
+
+/// Opening/closing balance subtype (`F` = Final/First, `M` = Intermediate).
+@derive(Copy, Eq, Show)
+pub enum BalanceKind {
+    /// `:60F:` / `:62F:` — First/Final balance.
+    Final
+    /// `:60M:` / `:62M:` — Intermediate balance (multi-page statement).
+    Intermediate
+}
+
+/// Return `true` when `k` is `.Intermediate`.
+@inline(always)
+pub fn BalanceKind.is_intermediate(k: BalanceKind) -> bool {
+    k is .Intermediate
+}
+
+/// Three-letter ISO 4217 currency code stored inline as 3 ASCII bytes (0 allocs).
+@derive(Copy, Eq, Show)
+pub struct Currency {
+    pub b0: u8
+    pub b1: u8
+    pub b2: u8
+}
+
+/// Return `true` when `b` is an ASCII letter (`A-Z` or `a-z`).
+@inline(always)
+priv fn is_ascii_alpha_byte(b: u8) -> bool {
+    (b >= 0x41u8 && b <= 0x5Au8) || (b >= 0x61u8 && b <= 0x7Au8)
+}
+
+/// Construct a validated [[Currency]] from 3 ASCII letter bytes.
+@inline
+pub fn Currency.from_bytes(bs: [u8]) -> Currency fails { Mt940Error } {
+    if bs.len() != 3u64
+        || !is_ascii_alpha_byte(bs[0u64])
+        || !is_ascii_alpha_byte(bs[1u64])
+        || !is_ascii_alpha_byte(bs[2u64])
+    {
+        fail Mt940Error.new(.InvalidCurrency, 0u64, 0u64, .None)
+    }
+    Currency { b0: bs[0u64], b1: bs[1u64], b2: bs[2u64] }
+}
+
+/// Construct a validated [[Currency]] from a 3-letter ASCII string (e.g. `"EUR"`).
+pub fn Currency.from_str(s: str) -> Currency fails { Mt940Error } {
+    Currency.from_bytes(s)?
+}
+
+/// Return the 3 currency bytes as a fixed stack array `[u8; 3]`.
+@inline(always)
+pub fn Currency.to_array(c: Currency) -> [u8; 3] {
+    [c.b0, c.b1, c.b2]
+}
+
+/// Compare `c` against a 3-byte ASCII string without heap allocation.
+@inline(always)
+pub fn Currency.eq_str(c: Currency, s: str) -> bool {
+    let bs: [u8] = s
+    bs.len() == 3u64 && bs[0u64] == c.b0 && bs[1u64] == c.b1 && bs[2u64] == c.b2
+}
+
+/// Format `c` as an owned 3-byte `str` (inline SSO in Blood, 0 heap allocs).
+pub fn Currency.to_str(c: Currency) -> str {
+    let arr: [u8; 3] = [c.b0, c.b1, c.b2]
+    std.text.from_utf8_slice(arr) ?? "???"
+}
+
+/// Exact base-10 fixed-point monetary amount (`mantissa * 10^(-scale)`),
+/// preserving the wire scale (`"50,00"` -> `mantissa=5000, scale=2`;
+/// `"50,5"` -> `mantissa=505, scale=1`; `"50,"` -> `mantissa=50, scale=0`),
+/// matching `rust_decimal::Decimal` bit-for-bit without floating-point rounding.
+@derive(Copy, Eq, Show)
+pub struct Amount {
+    /// Non-negative unscaled integer value (`<= 999_999_999_999_999`).
+    pub mantissa: u64
+    /// Number of decimal digits after the SWIFT comma (typically `0..=6`).
+    pub scale: u8
+}
+
+/// Compute `10^exp` for `exp <= 18`, failing with `.ArithmeticOverflow` otherwise.
+@inline
+priv fn pow10_u64(exp: u8) -> u64 fails { Mt940Error } {
+    if exp > 18u8 {
+        fail Mt940Error.new(.ArithmeticOverflow, 0u64, 0u64, .None)
+    }
+    let res: u64 = 1u64
+    let i: u8 = 0u8
+    while i < exp {
+        res = res * 10u64
+        i += 1u8
+    }
+    res
+}
+
+/// Construct an [[Amount]] directly from `(mantissa, scale)`.
+@inline(always)
+pub fn Amount.new(mantissa: u64, scale: u8) -> Amount {
+    Amount { mantissa: mantissa, scale: scale }
+}
+
+/// Construct an [[Amount]] from whole units, fractional units, and decimal `scale`.
+/// Example: `Amount.from_parts(54484u64, 4u64, 2u8)` -> `54484,04`.
+pub fn Amount.from_parts(whole: u64, frac: u64, scale: u8) -> Amount fails { Mt940Error } {
+    let p: u64 = pow10_u64(scale)?
+    if frac >= p {
+        fail Mt940Error.new(.InvalidAmount, 0u64, 0u64, .None)
+    }
+    if whole > (std.u64.MAX - frac) / p {
+        fail Mt940Error.new(.ArithmeticOverflow, 0u64, 0u64, .None)
+    }
+    Amount { mantissa: whole * p + frac, scale: scale }
+}
+
+/// Integer part before the decimal comma.
+@inline
+pub fn Amount.whole(a: Amount) -> u64 {
+    if a.scale == 0u8 {
+        return a.mantissa
+    }
+    let p: u64 = pow10_u64(a.scale) ?? 1u64
+    a.mantissa / p
+}
+
+/// Fractional part after the decimal comma (in `0..10^scale`).
+@inline
+pub fn Amount.frac(a: Amount) -> u64 {
+    if a.scale == 0u8 {
+        return 0u64
+    }
+    let p: u64 = pow10_u64(a.scale) ?? 1u64
+    a.mantissa % p
+}
+
+/// Strip trailing decimal zeros (e.g. `50,00` -> `50,`, `12,30` -> `12,3`).
+pub fn Amount.normalized(a: Amount) -> Amount {
+    let m: u64 = a.mantissa
+    let s: u8 = a.scale
+    if m == 0u64 {
+        return Amount { mantissa: 0u64, scale: 0u8 }
+    }
+    while s > 0u8 && (m % 10u64 == 0u64) {
+        m = m / 10u64
+        s -= 1u8
+    }
+    Amount { mantissa: m, scale: s }
+}
+
+/// Numeric equality ignoring trailing zeros (`50,00` == `50,0` == `50,`).
+@inline
+pub fn Amount.value_eq(a: Amount, b: Amount) -> bool {
+    let na: Amount = a.normalized()
+    let nb: Amount = b.normalized()
+    na.mantissa == nb.mantissa && na.scale == nb.scale
+}
+
+/// Convert `a` exactly to unsigned integer minor units at `target_scale`
+/// (e.g. `target_scale = 2` for cents).
+/// Fails `.ArithmeticOverflow` on overflow or if `a.scale > target_scale` has
+/// non-zero truncated digits (never rounds silently).
+pub fn Amount.to_minor_units(a: Amount, target_scale: u8) -> i64 fails { Mt940Error } {
+    let max_i64: u64 = 9223372036854775807u64
+    if a.scale == target_scale {
+        if a.mantissa > max_i64 {
+            fail Mt940Error.new(.ArithmeticOverflow, 0u64, 0u64, .None)
+        }
+        return a.mantissa.to_i64()
+    }
+    if a.scale < target_scale {
+        let diff: u8 = target_scale - a.scale
+        let factor: u64 = pow10_u64(diff)?
+        if a.mantissa > max_i64 / factor {
+            fail Mt940Error.new(.ArithmeticOverflow, 0u64, 0u64, .None)
+        }
+        return (a.mantissa * factor).to_i64()
+    }
+    let diff: u8 = a.scale - target_scale
+    let factor: u64 = pow10_u64(diff)?
+    if a.mantissa % factor != 0u64 {
+        fail Mt940Error.new(.ArithmeticOverflow, 0u64, 0u64, .None)
+    }
+    let scaled: u64 = a.mantissa / factor
+    if scaled > max_i64 {
+        fail Mt940Error.new(.ArithmeticOverflow, 0u64, 0u64, .None)
+    }
+    scaled.to_i64()
+}
+
+/// Convert `a` to exact cents (`scale = 2`).
+@inline
+pub fn Amount.to_cents(a: Amount) -> i64 fails { Mt940Error } {
+    a.to_minor_units(2u8)?
+}
+
+/// Convert `a` with `cd` into signed minor units (`+` for `Credit`/`ReverseDebit`,
+/// `-` for `Debit`/`ReverseCredit`).
+@inline
+pub fn Amount.signed_minor_units(a: Amount, cd: CreditDebit, target_scale: u8) -> i64 fails { Mt940Error } {
+    let mag: i64 = a.to_minor_units(target_scale)?
+    if cd.is_credit_effect() { mag } else { -mag }
+}
+
+/// Opening (`:60F:` / `:60M:`) or Closing (`:62F:` / `:62M:`) account balance.
+@derive(Copy, Eq, Show)
+pub struct Balance {
+    pub kind: BalanceKind
+    pub credit_debit: CreditDebit
+    pub date: Date
+    pub currency: Currency
+    pub amount: Amount
+}
+
+/// Return `true` when `b` is an intermediate balance (`:60M:` / `:62M:`).
+@inline(always)
+pub fn Balance.is_intermediate(b: Balance) -> bool {
+    b.kind is .Intermediate
+}
+
+/// Signed balance value in minor units at `target_scale`.
+@inline
+pub fn Balance.signed_minor_units(b: Balance, target_scale: u8) -> i64 fails { Mt940Error } {
+    b.amount.signed_minor_units(b.credit_debit, target_scale)?
+}
+
+/// Closing Available Balance (`:64:`) or Forward Available Balance (`:65:`).
+@derive(Copy, Eq, Show)
+pub struct AvailableBalance {
+    pub credit_debit: CreditDebit
+    pub date: Date
+    pub currency: Currency
+    pub amount: Amount
+}
+
+/// Signed available balance value in minor units at `target_scale`.
+@inline
+pub fn AvailableBalance.signed_minor_units(b: AvailableBalance, target_scale: u8) -> i64 fails { Mt940Error } {
+    b.amount.signed_minor_units(b.credit_debit, target_scale)?
+}
+
+/// Parsed `:28:` / `:28C:` statement number and optional sequence number,
+/// keeping both parsed `u32` integers and original zero-padded strings.
+@derive(Eq, Show)
+pub struct StatementNo {
+    pub statement_no: u32
+    pub sequence_no: Option<u32>
+    pub raw_statement: str
+    pub raw_sequence: Option<str>
+}
+
+// ---------------------------------------------------------------------------
+// Transaction Type Identification Codes (Tag :61:)
+// ---------------------------------------------------------------------------
+
+/// Prefix character of the 4-character `:61:` transaction type identification code.
+@derive(Copy, Eq, Show)
+pub enum TxTypePrefix {
+    /// `'N'` — Non-SWIFT / Standard SEPA transfer type (most common).
+    N
+    /// `'F'` — First advice / SWIFT transfer.
+    F
+    /// `'S'` — SWIFT MT message type code (e.g. `S103`, `S202`).
+    S
+}
+
+/// Return the ASCII prefix byte (`'N'`, `'F'`, `'S'`).
+@inline(always)
+pub fn TxTypePrefix.as_byte(p: TxTypePrefix) -> u8 {
+    match p {
+        .N => 0x4Eu8,
+        .F => 0x46u8,
+        .S => 0x53u8,
+    }
+}
+
+/// Complete SWIFT/SEPA 3-character transaction type identification code set
+/// (all 57 standard codes from `mt940 1.1.1` plus inline zero-alloc `NonStandard`).
+@derive(Copy, Eq, Show)
+pub enum TxTypeCode {
+    BNK
+    BOE
+    BRF
+    CAR
+    CAS
+    CHG
+    CHK
+    CLR
+    CMI
+    CMN
+    CMP
+    CMS
+    CMT
+    CMZ
+    COL
+    COM
+    CPN
+    DCR
+    DDT
+    DIS
+    DIV
+    EQA
+    EXT
+    FEX
+    INT
+    LBX
+    LDP
+    MAR
+    MAT
+    MGT
+    MSC
+    NWI
+    ODC
+    OPT
+    PCH
+    POP
+    PRN
+    REC
+    RED
+    RIG
+    RTI
+    SAL
+    SEC
+    SLE
+    STO
+    STP
+    SUB
+    SWP
+    TAX
+    TCK
+    TCM
+    TRA
+    TRF
+    TRN
+    UWC
+    VDA
+    WAR
+    NonStandard { b0: u8, b1: u8, b2: u8 }
+}
+
+/// Pack 3 ASCII bytes into a `u32` tag for single-switch lookup.
+@inline(always)
+priv fn pack3(b0: u8, b1: u8, b2: u8) -> u32 {
+    (b0.to_u32() << 16u32) | (b1.to_u32() << 8u32) | b2.to_u32()
+}
+
+/// Classify 3 ASCII alphanumeric bytes into a [[TxTypeCode]] (zero-alloc).
+pub fn TxTypeCode.from_bytes3(b0: u8, b1: u8, b2: u8) -> TxTypeCode {
+    let key: u32 = pack3(b0, b1, b2)
+    match key {
+        0x424E4Bu32 => .BNK,
+        0x424F45u32 => .BOE,
+        0x425246u32 => .BRF,
+        0x434152u32 => .CAR,
+        0x434153u32 => .CAS,
+        0x434847u32 => .CHG,
+        0x43484Bu32 => .CHK,
+        0x434C52u32 => .CLR,
+        0x434D49u32 => .CMI,
+        0x434D4Eu32 => .CMN,
+        0x434D50u32 => .CMP,
+        0x434D53u32 => .CMS,
+        0x434D54u32 => .CMT,
+        0x434D5Au32 => .CMZ,
+        0x434F4Cu32 => .COL,
+        0x434F4Du32 => .COM,
+        0x43504Eu32 => .CPN,
+        0x444352u32 => .DCR,
+        0x444454u32 => .DDT,
+        0x444953u32 => .DIS,
+        0x444956u32 => .DIV,
+        0x455141u32 => .EQA,
+        0x455854u32 => .EXT,
+        0x464558u32 => .FEX,
+        0x494E54u32 => .INT,
+        0x4C4258u32 => .LBX,
+        0x4C4450u32 => .LDP,
+        0x4D4152u32 => .MAR,
+        0x4D4154u32 => .MAT,
+        0x4D4754u32 => .MGT,
+        0x4D5343u32 => .MSC,
+        0x4E5749u32 => .NWI,
+        0x4F4443u32 => .ODC,
+        0x4F5054u32 => .OPT,
+        0x504348u32 => .PCH,
+        0x504F50u32 => .POP,
+        0x50524Eu32 => .PRN,
+        0x524543u32 => .REC,
+        0x524544u32 => .RED,
+        0x524947u32 => .RIG,
+        0x525449u32 => .RTI,
+        0x53414Cu32 => .SAL,
+        0x534543u32 => .SEC,
+        0x534C45u32 => .SLE,
+        0x53544Fu32 => .STO,
+        0x535450u32 => .STP,
+        0x535542u32 => .SUB,
+        0x535750u32 => .SWP,
+        0x544158u32 => .TAX,
+        0x54434Bu32 => .TCK,
+        0x54434Du32 => .TCM,
+        0x545241u32 => .TRA,
+        0x545246u32 => .TRF,
+        0x54524Eu32 => .TRN,
+        0x555743u32 => .UWC,
+        0x564441u32 => .VDA,
+        0x574152u32 => .WAR,
+        _ => .NonStandard { b0: b0, b1: b1, b2: b2 },
+    }
+}
+
+/// Return the 3 ASCII code bytes of `c` as a stack array `[u8; 3]`.
+pub fn TxTypeCode.to_bytes3(c: TxTypeCode) -> [u8; 3] {
+    match c {
+        .BNK => [0x42u8, 0x4Eu8, 0x4Bu8],
+        .BOE => [0x42u8, 0x4Fu8, 0x45u8],
+        .BRF => [0x42u8, 0x52u8, 0x46u8],
+        .CAR => [0x43u8, 0x41u8, 0x52u8],
+        .CAS => [0x43u8, 0x41u8, 0x53u8],
+        .CHG => [0x43u8, 0x48u8, 0x47u8],
+        .CHK => [0x43u8, 0x48u8, 0x4Bu8],
+        .CLR => [0x43u8, 0x4Cu8, 0x52u8],
+        .CMI => [0x43u8, 0x4Du8, 0x49u8],
+        .CMN => [0x43u8, 0x4Du8, 0x4Eu8],
+        .CMP => [0x43u8, 0x4Du8, 0x50u8],
+        .CMS => [0x43u8, 0x4Du8, 0x53u8],
+        .CMT => [0x43u8, 0x4Du8, 0x54u8],
+        .CMZ => [0x43u8, 0x4Du8, 0x5Au8],
+        .COL => [0x43u8, 0x4Fu8, 0x4Cu8],
+        .COM => [0x43u8, 0x4Fu8, 0x4Du8],
+        .CPN => [0x43u8, 0x50u8, 0x4Eu8],
+        .DCR => [0x44u8, 0x43u8, 0x52u8],
+        .DDT => [0x44u8, 0x44u8, 0x54u8],
+        .DIS => [0x44u8, 0x49u8, 0x53u8],
+        .DIV => [0x44u8, 0x49u8, 0x56u8],
+        .EQA => [0x45u8, 0x51u8, 0x41u8],
+        .EXT => [0x45u8, 0x58u8, 0x54u8],
+        .FEX => [0x46u8, 0x45u8, 0x58u8],
+        .INT => [0x49u8, 0x4Eu8, 0x54u8],
+        .LBX => [0x4Cu8, 0x42u8, 0x58u8],
+        .LDP => [0x4Cu8, 0x44u8, 0x50u8],
+        .MAR => [0x4Du8, 0x41u8, 0x52u8],
+        .MAT => [0x4Du8, 0x41u8, 0x54u8],
+        .MGT => [0x4Du8, 0x47u8, 0x54u8],
+        .MSC => [0x4Du8, 0x53u8, 0x43u8],
+        .NWI => [0x4Eu8, 0x57u8, 0x49u8],
+        .ODC => [0x4Fu8, 0x44u8, 0x43u8],
+        .OPT => [0x4Fu8, 0x50u8, 0x54u8],
+        .PCH => [0x50u8, 0x43u8, 0x48u8],
+        .POP => [0x50u8, 0x4Fu8, 0x50u8],
+        .PRN => [0x50u8, 0x52u8, 0x4Eu8],
+        .REC => [0x52u8, 0x45u8, 0x43u8],
+        .RED => [0x52u8, 0x45u8, 0x44u8],
+        .RIG => [0x52u8, 0x49u8, 0x47u8],
+        .RTI => [0x52u8, 0x54u8, 0x49u8],
+        .SAL => [0x53u8, 0x41u8, 0x4Cu8],
+        .SEC => [0x53u8, 0x45u8, 0x43u8],
+        .SLE => [0x53u8, 0x4Cu8, 0x45u8],
+        .STO => [0x53u8, 0x54u8, 0x4Fu8],
+        .STP => [0x53u8, 0x54u8, 0x50u8],
+        .SUB => [0x53u8, 0x55u8, 0x42u8],
+        .SWP => [0x53u8, 0x57u8, 0x50u8],
+        .TAX => [0x54u8, 0x41u8, 0x58u8],
+        .TCK => [0x54u8, 0x43u8, 0x4Bu8],
+        .TCM => [0x54u8, 0x43u8, 0x4Du8],
+        .TRA => [0x54u8, 0x52u8, 0x41u8],
+        .TRF => [0x54u8, 0x52u8, 0x46u8],
+        .TRN => [0x54u8, 0x52u8, 0x4Eu8],
+        .UWC => [0x55u8, 0x57u8, 0x43u8],
+        .VDA => [0x56u8, 0x44u8, 0x41u8],
+        .WAR => [0x57u8, 0x41u8, 0x52u8],
+        .NonStandard { b0, b1, b2 } => [b0, b1, b2],
+    }
+}
+
+/// Format `c` as its 3-character code string (e.g. `"TRF"`, `"MSC"`, `"033"`).
+pub fn TxTypeCode.to_code_str(c: TxTypeCode) -> str {
+    let arr: [u8; 3] = c.to_bytes3()
+    std.text.from_utf8_slice(arr) ?? "???"
+}
+
+// ---------------------------------------------------------------------------
+// Tag :86: Information to Account Owner (Plain & Structured ZKA/SEPA)
+// ---------------------------------------------------------------------------
+
+/// Extracted SEPA structured remittance tags (`EREF+`, `MREF+`, `CRED+`, `SVWZ+`,
+/// `KREF+`, `ABWA+`, `ABWE+`) parsed from a `:86:` purpose string.
+@derive(Eq, Show)
+pub struct SepaTags {
+    /// End-to-End Reference (`EREF+`).
+    pub eref: Option<str>
+    /// Mandate Reference (`MREF+`).
+    pub mref: Option<str>
+    /// Creditor Identifier (`CRED+`).
+    pub cred: Option<str>
+    /// Remittance Purpose (`SVWZ+`).
+    pub svwz: Option<str>
+    /// Customer Reference (`KREF+`).
+    pub kref: Option<str>
+    /// Ultimate Debtor (`ABWA+`).
+    pub abwa: Option<str>
+    /// Ultimate Creditor (`ABWE+`).
+    pub abwe: Option<str>
+}
+
+/// Construct an empty [[SepaTags]].
+pub fn SepaTags.empty() -> SepaTags {
+    SepaTags {
+        eref: .None,
+        mref: .None,
+        cred: .None,
+        svwz: .None,
+        kref: .None,
+        abwa: .None,
+        abwe: .None,
+    }
+}
+
+/// Return `true` when none of the SEPA tags were found.
+pub fn SepaTags.is_empty(t: SepaTags) -> bool {
+    t.eref is .None
+        && t.mref is .None
+        && t.cred is .None
+        && t.svwz is .None
+        && t.kref is .None
+        && t.abwa is .None
+        && t.abwe is .None
+}
+
+/// Structured German ZKA/FinTS/SEPA `:86:` subfields (`?00`..`?79`), matching
+/// `mt940 1.1.1`'s `InformationToAccountOwner::Structured` field-for-field.
+@derive(Eq, Show)
+pub struct StructuredInfo86 {
+    /// Leading 3-digit ZKA business transaction code (GVC, e.g. `"166"`, `"105"`).
+    pub transaction_code: str
+    /// `?00` — Posting text (Buchungstext).
+    pub posting_text: Option<str>
+    /// `?10` — Prima nota number.
+    pub prima_nota: Option<str>
+    /// `?11` — Extension subfield 11.
+    pub unknown11: Option<str>
+    /// `?20`..`?29` — Remittance purpose (Verwendungszweck, concatenated).
+    pub purpose: Option<str>
+    /// `?30` — Counterparty bank code / BIC (BLZ/BIC).
+    pub applicant_bin: Option<str>
+    /// `?31` — Counterparty account number / IBAN.
+    pub applicant_iban: Option<str>
+    /// `?32`..`?33` — Counterparty name (concatenated).
+    pub applicant_name: Option<str>
+    /// `?34` — Text key extension / return debit notes.
+    pub return_debit_notes: Option<str>
+    /// `?35` — Recipient name.
+    pub recipient_name: Option<str>
+    /// `?38` — Extension subfield 38.
+    pub unknown38: Option<str>
+    /// `?60`..`?63` — Additional purpose lines (concatenated; `?60`..`?62` in strict mode).
+    pub additional_purpose: Option<str>
+    /// `?70`..`?79` — Extended / bank-specific subfields (concatenated).
+    pub unknown70: Option<str>
+}
+
+/// Construct an empty [[StructuredInfo86]] with the given 3-digit `transaction_code`.
+pub fn StructuredInfo86.new(move transaction_code: str) -> StructuredInfo86 {
+    StructuredInfo86 {
+        transaction_code: transaction_code,
+        posting_text: .None,
+        prima_nota: .None,
+        unknown11: .None,
+        purpose: .None,
+        applicant_bin: .None,
+        applicant_iban: .None,
+        applicant_name: .None,
+        return_debit_notes: .None,
+        recipient_name: .None,
+        unknown38: .None,
+        additional_purpose: .None,
+        unknown70: .None,
+    }
+}
+
+/// Tag `:86:` Information to Account Owner: either unstructured plain text or
+/// structured ZKA/SEPA subfields.
+@derive(Eq, Show)
+pub enum Info86 {
+    /// Unstructured multi-line text (`\r\n` normalized to `\n`).
+    Plain { text: str }
+    /// Structured ZKA/SEPA `?00`..`?79` subfields.
+    Structured { fields: StructuredInfo86 }
+}
+
+// ---------------------------------------------------------------------------
+// Transaction (:61: + :86:) and Statement (:20:..:65:)
+// ---------------------------------------------------------------------------
+
+/// One parsed MT940 statement line (`:61:` plus optional associated `:86:`).
+@derive(Eq, Show)
+pub struct Transaction {
+    pub value_date: Date
+    pub entry_date: Option<EntryDate>
+    pub credit_debit: CreditDebit
+    pub funds_code: Option<u8>
+    pub amount: Amount
+    pub tx_type_prefix: TxTypePrefix
+    pub tx_type_code: TxTypeCode
+    pub customer_ref: str
+    pub bank_ref: Option<str>
+    pub supplementary: Option<str>
+    pub info_86: Option<Info86>
+}
+
+/// Resolve `tx.entry_date` against `tx.value_date.year` (matching `mt940 1.1.1`).
+pub fn Transaction.resolved_entry_date(tx: Transaction) -> Option<Date> fails { Mt940Error } {
+    let .Some(ed) = tx.entry_date else { return .None }
+    .Some(ed.resolve_year(tx.value_date)?)
+}
+
+/// Signed transaction amount in exact minor units at `target_scale`.
+@inline
+pub fn Transaction.signed_minor_units(tx: Transaction, target_scale: u8) -> i64 fails { Mt940Error } {
+    tx.amount.signed_minor_units(tx.credit_debit, target_scale)?
+}
+
+/// Exact integer-arithmetic reconciliation report for a [[Statement]].
+@derive(Eq, Show)
+pub struct ReconciliationReport {
+    /// `true` iff `opening_minor + tx_net_minor == actual_closing_minor`.
+    pub balanced: bool
+    /// Common decimal scale used for exact integer reconciliation.
+    pub scale: u8
+    /// Signed opening balance (`:60F:`/`:60M:`) in minor units.
+    pub opening_minor: i64
+    /// Sum of signed transaction amounts (`:61:`) in minor units.
+    pub tx_net_minor: i64
+    /// Computed `opening_minor + tx_net_minor`.
+    pub expected_closing_minor: i64
+    /// Reported closing balance (`:62F:`/`:62M:`) in minor units.
+    pub actual_closing_minor: i64
+    /// `actual_closing_minor - expected_closing_minor` (`0` when balanced).
+    pub discrepancy_minor: i64
+    /// Number of `:61:` transactions reconciled.
+    pub tx_count: u64
+    /// Number of `Credit` transactions.
+    pub credit_count: u64
+    /// Number of `Debit` transactions.
+    pub debit_count: u64
+    /// Number of reversal (`RC`/`RD`) transactions.
+    pub reversal_count: u64
+}
+
+/// One parsed SWIFT MT940 Customer Statement Message (`:20:` through `:62F/M:`/`:64:`/`:65:`).
+@derive(Eq, Show)
+pub struct Statement {
+    /// `:20:` — Transaction Reference Number.
+    pub transaction_ref: str
+    /// `:21:` — Related Reference (optional).
+    pub related_ref: Option<str>
+    /// `:25:` — Account Identification.
+    pub account_id: str
+    /// `:28:` / `:28C:` — Statement Number and optional Sequence Number.
+    pub statement_no: StatementNo
+    /// `:60F:` / `:60M:` — Opening Balance.
+    pub opening_balance: Balance
+    /// `:61:` (+ associated `:86:`) statement lines.
+    pub transactions: Vec<Transaction>
+    /// `:62F:` / `:62M:` — Closing Balance.
+    pub closing_balance: Balance
+    /// `:64:` — Closing Available Balance (optional).
+    pub closing_available_balance: Option<AvailableBalance>
+    /// `:65:` — Forward Available Balances (optional, supports multiple `:65:` tags).
+    pub forward_available_balances: Vec<AvailableBalance>
+    /// Message-level `:86:` appearing after `:62F/M:`, `:64:`, or `:65:`.
+    pub account_owner_info: Option<Info86>
+}
+
+/// Return the last `:65:` forward available balance (matching `mt940 1.1.1`'s
+/// `Message.forward_available_balance`).
+pub fn Statement.forward_available_balance(s: Statement) -> Option<AvailableBalance> {
+    let n: u64 = s.forward_available_balances.len()
+    if n == 0u64 {
+        .None
+    } else {
+        .Some(s.forward_available_balances[n - 1u64])
+    }
+}
+
+/// Checked signed addition returning `.ArithmeticOverflow` on overflow.
+@inline
+priv fn checked_add_i64(a: i64, b: i64) -> i64 fails { Mt940Error } {
+    let max_i: i64 = 9223372036854775807i64
+    let min_i: i64 = -9223372036854775807i64 - 1i64
+    if b > 0i64 && a > max_i - b {
+        fail Mt940Error.new(.ArithmeticOverflow, 0u64, 0u64, .None)
+    }
+    if b < 0i64 && a < min_i - b {
+        fail Mt940Error.new(.ArithmeticOverflow, 0u64, 0u64, .None)
+    }
+    a + b
+}
+
+/// Checked signed subtraction returning `.ArithmeticOverflow` on overflow.
+@inline
+priv fn checked_sub_i64(a: i64, b: i64) -> i64 fails { Mt940Error } {
+    let max_i: i64 = 9223372036854775807i64
+    let min_i: i64 = -9223372036854775807i64 - 1i64
+    if b < 0i64 && a > max_i + b {
+        fail Mt940Error.new(.ArithmeticOverflow, 0u64, 0u64, .None)
+    }
+    if b > 0i64 && a < min_i + b {
+        fail Mt940Error.new(.ArithmeticOverflow, 0u64, 0u64, .None)
+    }
+    a - b
+}
+
+/// Reconcile `opening_balance + sum(signed_txs) == closing_balance` in exact
+/// fixed-point integer arithmetic (no floating-point rounding).
+pub fn Statement.reconcile_balances(s: Statement) -> ReconciliationReport fails { Mt940Error } {
+    let max_scale: u8 = if s.opening_balance.amount.scale > s.closing_balance.amount.scale {
+        s.opening_balance.amount.scale
+    } else {
+        s.closing_balance.amount.scale
+    }
+    let n: u64 = s.transactions.len()
+    let i: u64 = 0u64
+    while i < n {
+        let sc: u8 = s.transactions[i].amount.scale
+        if sc > max_scale {
+            max_scale = sc
+        }
+        i += 1u64
+    }
+    let opening_minor: i64 = s.opening_balance.signed_minor_units(max_scale)?
+    let actual_closing_minor: i64 = s.closing_balance.signed_minor_units(max_scale)?
+    let tx_net: i64 = 0i64
+    let credits: u64 = 0u64
+    let debits: u64 = 0u64
+    let reversals: u64 = 0u64
+    let j: u64 = 0u64
+    while j < n {
+        let cd: CreditDebit = s.transactions[j].credit_debit
+        match cd {
+            .Credit => credits += 1u64,
+            .Debit => debits += 1u64,
+            .ReverseCredit | .ReverseDebit => reversals += 1u64,
+        }
+        let delta: i64 = s.transactions[j].signed_minor_units(max_scale)?
+        tx_net = checked_add_i64(tx_net, delta)?
+        j += 1u64
+    }
+    let expected_closing: i64 = checked_add_i64(opening_minor, tx_net)?
+    let diff: i64 = checked_sub_i64(actual_closing_minor, expected_closing)?
+    ReconciliationReport {
+        balanced: diff == 0i64,
+        scale: max_scale,
+        opening_minor: opening_minor,
+        tx_net_minor: tx_net,
+        expected_closing_minor: expected_closing,
+        actual_closing_minor: actual_closing_minor,
+        discrepancy_minor: diff,
+        tx_count: n,
+        credit_count: credits,
+        debit_count: debits,
+        reversal_count: reversals,
+    }
+}

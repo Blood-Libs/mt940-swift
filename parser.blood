@@ -1,0 +1,585 @@
+/// Owned SWIFT MT940 DOM parser (`parse_mt940`, `parse_mt940_str`,
+/// `parse_mt940_with_options`, `parse_fields`), SEPA remittance tag extraction
+/// (`parse_sepa_tags`, `StructuredInfo86.sepa_tags`), and bank-quirk sanitizers
+/// (`sanitize`, `to_swift_charset`, `strip_stuff_between_messages`,
+/// `strip_excess_tag86_lines`).
+namespace mt940_swift
+
+/// Raw unparsed `:TAG:VALUE` field returned by [[parse_fields]] (parity with
+/// `mt940::Field`).
+@derive(Eq, Show)
+pub struct RawField {
+    pub tag: str
+    pub value: str
+}
+
+/// Construct a [[RawField]] from owned `tag` and `value`.
+pub fn RawField.new(move tag: str, move value: str) -> RawField {
+    RawField { tag: tag, value: value }
+}
+
+/// Convert `data[sp.start..sp.end]` to an owned `str`, normalizing `\r\n` to `\n`.
+priv fn span_to_str_lf(data: [u8], sp: Span) -> str fails { Mt940Error } {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(sp.len())
+    let p: u64 = sp.start
+    let e: u64 = sp.end
+    while p < e {
+        let ch: u8 = data[p]
+        if ch == 0x0Du8 && p + 1u64 < e && data[p + 1u64] == 0x0Au8 {
+            p += 1u64
+        } else {
+            b.push_byte(ch)
+            p += 1u64
+        }
+    }
+    b.to_str() catch {
+        std.Malformed { .. } => fail Mt940Error.new(.InvalidUtf8, sp.start, 0u64, .None),
+    }
+}
+
+/// Convert raw UTF-8 bytes `data[sp.start..sp.end]` to an owned `str`.
+priv fn span_to_str(data: [u8], sp: Span) -> str fails { Mt940Error } {
+    std.text.from_utf8_slice(data[sp.start..sp.end]) catch {
+        std.Malformed { .. } => fail Mt940Error.new(.InvalidUtf8, sp.start, 0u64, .None),
+    }
+}
+
+/// Append `src` to `dst`, initializing `dst` to `.Some(...)` when empty.
+priv fn append_opt_str(mut dst: Option<str>, move src: str) {
+    let cur: Option<str> = std.mem.replace(mut dst, .None)
+    match move cur {
+        .Some(s) => {
+            let acc: str = s
+            acc.push(src)
+            dst = .Some(acc)
+        }
+        .None => {
+            dst = .Some(src)
+        }
+    }
+}
+
+/// Parse a `:86:` field value into [[Info86]] (`Plain` or `Structured`).
+/// Strips `\r` and `\n` before checking for ZKA `DDD(?DD<value>)+` structure,
+/// matching `mt940 1.1.1` (`parse_86_tag`).
+pub fn parse_tag86_with_options(
+    data: [u8],
+    val: Span,
+    opts: ParseOptions,
+    line: u64,
+) -> Info86 fails { Mt940Error } {
+    let _ = validate_tag86_lines(data, val, opts, line)?
+
+    // Build flattened bytes without \r/\n (stack fast-path up to 512B, heap fallback for lenient >512B).
+    let flat_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(val.len())
+    let p: u64 = val.start
+    let e: u64 = val.end
+    while p < e {
+        let ch: u8 = data[p]
+        if ch != 0x0Au8 && ch != 0x0Du8 {
+            flat_buf.push_byte(ch)
+        }
+        p += 1u64
+    }
+    let flat: [u8] = flat_buf.view_of()
+    let flen: u64 = flat.len()
+
+    let .Some((code3, sit)) = Subfield86Iter.from_flat(flat, flen) else {
+        let plain: str = span_to_str_lf(data, val)?
+        return .Plain { text: plain }
+    }
+
+    let tx_code_str: str = std.text.from_utf8_slice(code3) catch {
+        std.Malformed { .. } => fail Mt940Error.new(.InvalidUtf8, val.start, line, .Tag86),
+    }
+    let info: StructuredInfo86 = StructuredInfo86.new(move tx_code_str)
+    loop {
+        let .Some(sf) = sit.next(flat) else { break }
+        let g: u8 = zka_subfield_group(sf.code, opts.allow_subfield_63)
+        if g == 255u8 {
+            if opts.strict_subfields {
+                fail Mt940Error.new(.UnknownSubfield, val.start, line, .Tag86)
+            }
+            continue
+        }
+        let sv: str = span_to_str(flat, sf.value)?
+        match g {
+            0u8 => info.posting_text = .Some(sv),
+            1u8 => info.prima_nota = .Some(sv),
+            2u8 => append_opt_str(mut info.unknown11, move sv),
+            3u8 => append_opt_str(mut info.purpose, move sv),
+            4u8 => info.applicant_bin = .Some(sv),
+            5u8 => info.applicant_iban = .Some(sv),
+            6u8 => append_opt_str(mut info.applicant_name, move sv),
+            7u8 => info.return_debit_notes = .Some(sv),
+            8u8 => info.recipient_name = .Some(sv),
+            9u8 => append_opt_str(mut info.unknown38, move sv),
+            10u8 => append_opt_str(mut info.additional_purpose, move sv),
+            11u8 => append_opt_str(mut info.unknown70, move sv),
+            _ => (),
+        }
+    }
+    .Structured { fields: info }
+}
+
+/// Merge a newly parsed `:86:` [[Info86]] into an existing `Option<Info86>`
+/// following `mt940 1.1.1` rules:
+/// - `None` + `new` -> `Some(new)`
+/// - `Plain` + `Plain` -> concatenate
+/// - `Plain` + `Structured` -> replace with `Structured`
+/// - `Structured` + anything -> keep existing `Structured`
+priv fn merge_info_86(mut target: Option<Info86>, move incoming: Info86) {
+    let cur: Option<Info86> = std.mem.replace(mut target, .None)
+    match move cur {
+        .None => target = .Some(incoming),
+        .Some(existing) => {
+            match move existing {
+                .Plain { text } => {
+                    match move incoming {
+                        .Plain { text: more } => {
+                            let acc: str = text
+                            acc.push(more)
+                            target = .Some(.Plain { text: acc })
+                        }
+                        .Structured { fields } => {
+                            target = .Some(.Structured { fields: fields })
+                        }
+                    }
+                }
+                .Structured { fields } => {
+                    target = .Some(.Structured { fields: fields })
+                }
+            }
+        }
+    }
+}
+
+/// Extract SEPA structured remittance tags (`EREF+`, `MREF+`, `CRED+`, `SVWZ+`,
+/// `KREF+`, `ABWA+`, `ABWE+`) from a `:86:` purpose string.
+pub fn parse_sepa_tags(purpose: str) -> SepaTags {
+    let bytes: [u8] = purpose
+    let it: SepaTagIter = SepaTagIter.new(bytes)
+    let out: SepaTags = SepaTags.empty()
+    loop {
+        let .Some(tv) = it.next(bytes) else { break }
+        let val: str = std.text.from_utf8_slice(tv.value.slice(bytes)) ?? ""
+        match tv.kind {
+            .Eref => out.eref = .Some(val),
+            .Mref => out.mref = .Some(val),
+            .Cred => out.cred = .Some(val),
+            .Svwz => out.svwz = .Some(val),
+            .Kref => out.kref = .Some(val),
+            .Abwa => out.abwa = .Some(val),
+            .Abwe => out.abwe = .Some(val),
+        }
+    }
+    out
+}
+
+/// Extract SEPA structured remittance tags (`EREF+`, `MREF+`, `CRED+`, `SVWZ+`,
+/// `KREF+`, `ABWA+`, `ABWE+`) from `info.purpose` and `info.additional_purpose`.
+pub fn StructuredInfo86.sepa_tags(info: StructuredInfo86) -> SepaTags {
+    let combined: std.bytes.Bytes = std.bytes.Bytes.new()
+    if info.purpose is .Some(p) {
+        combined.push_str(p)
+    }
+    if info.additional_purpose is .Some(ap) {
+        combined.push_str(ap)
+    }
+    if combined.is_empty() {
+        return SepaTags.empty()
+    }
+    let s: str = combined.to_str() ?? ""
+    parse_sepa_tags(s)
+}
+
+/// First-pass raw field extraction returning all `:TAG:VALUE` fields in `data`
+/// without validating tag ordering or field contents (parity with `mt940::parse_fields`).
+pub fn parse_fields(data: [u8]) -> Vec<RawField> fails { Mt940Error } {
+    if !std.bytes.is_valid_utf8(data) {
+        fail Mt940Error.new(.InvalidUtf8, 0u64, 1u64, .None)
+    }
+    let it: Mt940TagIter = Mt940TagIter.new(data)
+    let out: Vec<RawField> = []
+    loop {
+        let .Some(ts) = it.next(data)? else { break }
+        let tag_s: str = span_to_str(data, ts.tag)?
+        let val_s: str = span_to_str_lf(data, ts.value)?
+        out.push(RawField.new(move tag_s, move val_s))
+    }
+    out
+}
+
+/// Parse all SWIFT MT940 statements in `data` with custom [[ParseOptions]].
+pub fn parse_mt940_with_options(data: [u8], opts: ParseOptions) -> Vec<Statement> fails { Mt940Error } {
+    if data.is_empty() {
+        fail Mt940Error.new(.MissingRequiredTag, 0u64, 1u64, .Tag20)
+    }
+    if !std.bytes.is_valid_utf8(data) {
+        fail Mt940Error.new(.InvalidUtf8, 0u64, 1u64, .None)
+    }
+
+    let st: Mt940Stream = Mt940Stream.with_options(data, opts)
+    let statements: Vec<Statement> = []
+
+    let tx_ref: str = ""
+    let related_ref: Option<str> = .None
+    let account_id: str = ""
+    let stmt_no: StatementNo = StatementNo {
+        statement_no: 0u32,
+        sequence_no: .None,
+        raw_statement: "",
+        raw_sequence: .None,
+    }
+    let dummy_date: Date = Date { year: 2000u16, month: 1u8, day: 1u8 }
+    let dummy_ccy: Currency = Currency { b0: 0x45u8, b1: 0x55u8, b2: 0x52u8 }
+    let dummy_bal: Balance = Balance {
+        kind: .Final,
+        credit_debit: .Credit,
+        date: dummy_date,
+        currency: dummy_ccy,
+        amount: Amount.new(0u64, 0u8),
+    }
+    let opening_bal: Balance = dummy_bal
+    let closing_bal: Balance = dummy_bal
+    let txs: Vec<Transaction> = []
+    let closing_avail: Option<AvailableBalance> = .None
+    let forward_avails: Vec<AvailableBalance> = []
+    let msg_info: Option<Info86> = .None
+
+    loop {
+        let .Some(ev) = st.next(data)? else { break }
+        match ev {
+            .StatementStart { tx_ref: tr_sp } => {
+                tx_ref = span_to_str(data, tr_sp)?
+                related_ref = .None
+                account_id = ""
+                opening_bal = dummy_bal
+                closing_bal = dummy_bal
+                txs = []
+                closing_avail = .None
+                forward_avails = []
+                msg_info = .None
+            }
+            .RelatedRef { span } => {
+                related_ref = .Some(span_to_str(data, span)?)
+            }
+            .AccountId { span } => {
+                account_id = span_to_str(data, span)?
+            }
+            .StatementNumber { view } => {
+                let raw_s: str = span_to_str(data, view.raw_statement)?
+                let raw_q: Option<str> = if view.raw_sequence is .Some(qsp) {
+                    .Some(span_to_str(data, qsp)?)
+                } else {
+                    .None
+                }
+                stmt_no = StatementNo {
+                    statement_no: view.statement_no,
+                    sequence_no: view.sequence_no,
+                    raw_statement: raw_s,
+                    raw_sequence: raw_q,
+                }
+            }
+            .OpeningBalance { balance } => {
+                opening_bal = balance
+            }
+            .Transaction { tx } => {
+                let cust: str = span_to_str(data, tx.customer_ref)?
+                let bank: Option<str> = if tx.bank_ref is .Some(bsp) {
+                    .Some(span_to_str(data, bsp)?)
+                } else {
+                    .None
+                }
+                let sup: Option<str> = if tx.supplementary is .Some(ssp) {
+                    .Some(span_to_str(data, ssp)?)
+                } else {
+                    .None
+                }
+                txs.push(Transaction {
+                    value_date: tx.value_date,
+                    entry_date: tx.entry_date,
+                    credit_debit: tx.credit_debit,
+                    funds_code: tx.funds_code,
+                    amount: tx.amount,
+                    tx_type_prefix: tx.tx_type_prefix,
+                    tx_type_code: tx.tx_type_code,
+                    customer_ref: cust,
+                    bank_ref: bank,
+                    supplementary: sup,
+                    info_86: .None,
+                })
+            }
+            .TxInfo86 { raw, .. } => {
+                let parsed: Info86 = parse_tag86_with_options(data, raw, opts, st.tags.line)?
+                let n: u64 = txs.len()
+                if n > 0u64 {
+                    let last_idx: u64 = n - 1u64
+                    let prev: Option<Info86> = std.mem.replace(mut txs[last_idx].info_86, .None)
+                    merge_info_86(mut prev, move parsed)
+                    txs[last_idx].info_86 = prev
+                }
+            }
+            .ClosingBalance { balance } => {
+                closing_bal = balance
+            }
+            .ClosingAvailableBalance { balance } => {
+                closing_avail = .Some(balance)
+            }
+            .ForwardAvailableBalance { balance } => {
+                forward_avails.push(balance)
+            }
+            .MessageInfo86 { raw, .. } => {
+                let parsed: Info86 = parse_tag86_with_options(data, raw, opts, st.tags.line)?
+                merge_info_86(mut msg_info, move parsed)
+            }
+            .StatementEnd => {
+                let done_tx_ref: str = std.mem.replace(mut tx_ref, "")
+                let done_rel: Option<str> = std.mem.replace(mut related_ref, .None)
+                let done_acc: str = std.mem.replace(mut account_id, "")
+                let done_sno: StatementNo = std.mem.replace(
+                    mut stmt_no,
+                    StatementNo {
+                        statement_no: 0u32,
+                        sequence_no: .None,
+                        raw_statement: "",
+                        raw_sequence: .None,
+                    },
+                )
+                let done_txs: Vec<Transaction> = std.mem.replace(mut txs, [])
+                let done_fwds: Vec<AvailableBalance> = std.mem.replace(mut forward_avails, [])
+                let done_msg_info: Option<Info86> = std.mem.replace(mut msg_info, .None)
+                statements.push(Statement {
+                    transaction_ref: done_tx_ref,
+                    related_ref: done_rel,
+                    account_id: done_acc,
+                    statement_no: done_sno,
+                    opening_balance: opening_bal,
+                    transactions: done_txs,
+                    closing_balance: closing_bal,
+                    closing_available_balance: closing_avail,
+                    forward_available_balances: done_fwds,
+                    account_owner_info: done_msg_info,
+                })
+            }
+        }
+    }
+
+    statements
+}
+
+/// Parse all SWIFT MT940 statements in `data` using strict validation rules
+/// (exact parity with `mt940::parse_mt940` in `mt940 1.1.1`).
+pub fn parse_mt940(data: [u8]) -> Vec<Statement> fails { Mt940Error } {
+    parse_mt940_with_options(data, ParseOptions.strict())?
+}
+
+/// Parse all SWIFT MT940 statements from a `str` using strict validation rules.
+pub fn parse_mt940_str(s: str) -> Vec<Statement> fails { Mt940Error } {
+    parse_mt940(s)?
+}
+
+/// Parse all SWIFT MT940 statements in `data` using lenient options (accepting
+/// `-` block separators, `?63`, `'S'` tx type prefix, and >6-line `:86:` blocks).
+pub fn parse_mt940_lenient(data: [u8]) -> Vec<Statement> fails { Mt940Error } {
+    parse_mt940_with_options(data, ParseOptions.lenient())?
+}
+
+// ---------------------------------------------------------------------------
+// Sanitizers (Parity with `mt940::sanitizers`)
+// ---------------------------------------------------------------------------
+
+/// Transliterate a Unicode scalar `cp` into SWIFT MT101/MT940-safe ASCII bytes,
+/// replacing non-transliterable characters with `'.'` (matching `mt940::sanitizers::to_swift_charset`).
+priv fn push_swift_sanitized_char(mut out: std.bytes.Bytes, cp: u32) {
+    if cp < 128u32 {
+        let b: u8 = cp.to_u8()
+        if is_swift_ascii(b) {
+            out.push_byte(b)
+        } else {
+            out.push_byte(0x2Eu8)
+        }
+        return
+    }
+    if cp == 0x2018u32 {
+        out.push_byte(0xE2u8)
+        out.push_byte(0x80u8)
+        out.push_byte(0x98u8)
+        return
+    }
+    match cp {
+        // Uppercase Latin-1 Supplement & Extended-A
+        0x00C0u32 | 0x00C1u32 | 0x00C2u32 | 0x00C3u32 | 0x00C4u32 | 0x00C5u32 | 0x0104u32 => out.push_byte(0x41u8),
+        0x00C6u32 => out.push_str("AE"),
+        0x00C7u32 | 0x0106u32 | 0x010Cu32 => out.push_byte(0x43u8),
+        0x00C8u32 | 0x00C9u32 | 0x00CAu32 | 0x00CBu32 | 0x0118u32 => out.push_byte(0x45u8),
+        0x00CCu32 | 0x00CDu32 | 0x00CEu32 | 0x00CFu32 => out.push_byte(0x49u8),
+        0x00D0u32 => out.push_byte(0x44u8),
+        0x00D1u32 | 0x0143u32 => out.push_byte(0x4Eu8),
+        0x00D2u32 | 0x00D3u32 | 0x00D4u32 | 0x00D5u32 | 0x00D6u32 | 0x00D8u32 => out.push_byte(0x4Fu8),
+        0x00D9u32 | 0x00DAu32 | 0x00DBu32 | 0x00DCu32 => out.push_byte(0x55u8),
+        0x00DDu32 => out.push_byte(0x59u8),
+        0x00DEu32 => out.push_str("Th"),
+        0x00DFu32 => out.push_str("ss"),
+        // Lowercase Latin-1 Supplement & Extended-A
+        0x00E0u32 | 0x00E1u32 | 0x00E2u32 | 0x00E3u32 | 0x00E4u32 | 0x00E5u32 | 0x0105u32 => out.push_byte(0x61u8),
+        0x00E6u32 => out.push_str("ae"),
+        0x00E7u32 | 0x0107u32 | 0x010Du32 => out.push_byte(0x63u8),
+        0x00E8u32 | 0x00E9u32 | 0x00EAu32 | 0x00EBu32 | 0x0119u32 => out.push_byte(0x65u8),
+        0x00ECu32 | 0x00EDu32 | 0x00EEu32 | 0x00EFu32 => out.push_byte(0x69u8),
+        0x00F0u32 => out.push_byte(0x64u8),
+        0x00F1u32 | 0x0144u32 => out.push_byte(0x6Eu8),
+        0x00F2u32 | 0x00F3u32 | 0x00F4u32 | 0x00F5u32 | 0x00F6u32 | 0x00F8u32 => out.push_byte(0x6Fu8),
+        0x00F9u32 | 0x00FAu32 | 0x00FBu32 | 0x00FCu32 => out.push_byte(0x75u8),
+        0x00FDu32 | 0x00FFu32 => out.push_byte(0x79u8),
+        0x00FEu32 => out.push_str("th"),
+        0x0141u32 => out.push_byte(0x4Cu8),
+        0x0142u32 => out.push_byte(0x6Cu8),
+        0x0152u32 => out.push_str("OE"),
+        0x0153u32 => out.push_str("oe"),
+        0x015Au32 | 0x0160u32 => out.push_byte(0x53u8),
+        0x015Bu32 | 0x0161u32 => out.push_byte(0x73u8),
+        0x0179u32 | 0x017Bu32 | 0x017Du32 => out.push_byte(0x5Au8),
+        0x017Au32 | 0x017Cu32 | 0x017Eu32 => out.push_byte(0x7Au8),
+        _ => out.push_byte(0x2Eu8),
+    }
+}
+
+/// Convert `s` to conform to the SWIFT MT101/MT940 character set (transliterating
+/// accented Latin characters and replacing disallowed characters with `'.'`).
+pub fn to_swift_charset(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
+    for cp in s.chars() {
+        push_swift_sanitized_char(mut out, cp)
+    }
+    out.to_str() ?? ""
+}
+
+/// Return `true` when `line` begins with `:<alnum>+:` and contains a non-empty
+/// value or valid tag prefix.
+priv fn line_tag_slice(line: str) -> Option<TagKind> {
+    let bs: [u8] = line
+    let n: u64 = bs.len()
+    if n < 3u64 || bs[0u64] != 0x3Au8 {
+        return .None
+    }
+    let q: u64 = 1u64
+    while q < n && is_ascii_alnum(bs[q]) {
+        q += 1u64
+    }
+    if q == 1u64 || q >= n || bs[q] != 0x3Au8 {
+        return .None
+    }
+    .Some(classify_tag_bytes(bs[1u64..q]))
+}
+
+/// Strip non-tag separator lines between messages (e.g. `-`, `--`, trailers
+/// before `:20:` or after a non-`:86:` closing tag), matching
+/// `mt940::sanitizers::strip_stuff_between_messages`.
+pub fn strip_stuff_between_messages(s: str) -> str {
+    let lines: Vec<str> = s.lines()
+    let total: u64 = lines.len()
+    if total == 0u64 {
+        return ""
+    }
+    let is_tag: Vec<bool> = Vec.filled<bool>(total, false)
+    let is_tag_20: Vec<bool> = Vec.filled<bool>(total, false)
+    let deleted: Vec<bool> = Vec.filled<bool>(total, false)
+    let last_tag_idx: u64 = 0u64
+    let last_was_86: bool = false
+    let has_any_tag: bool = false
+
+    let i: u64 = 0u64
+    while i < total {
+        if line_tag_slice(lines[i]) is .Some(kind) {
+            is_tag[i] = true
+            has_any_tag = true
+            last_tag_idx = i
+            last_was_86 = kind is .Tag86
+            if kind is .Tag20 {
+                is_tag_20[i] = true
+            }
+        }
+        i += 1u64
+    }
+
+    // Delete non-tag lines immediately preceding every `:20:` line back to the previous tag.
+    let j: u64 = 0u64
+    while j < total {
+        if is_tag_20[j] {
+            let k: u64 = j
+            while k > 0u64 {
+                k -= 1u64
+                if is_tag[k] {
+                    break
+                }
+                deleted[k] = true
+            }
+        }
+        j += 1u64
+    }
+
+    // If the final tag in the file is not `:86:`, delete trailing non-tag lines after it.
+    if has_any_tag && !last_was_86 {
+        let m: u64 = last_tag_idx + 1u64
+        while m < total {
+            deleted[m] = true
+            m += 1u64
+        }
+    }
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len() + 2u64)
+    let r: u64 = 0u64
+    while r < total {
+        if !deleted[r] {
+            out.push_str(lines[r])
+            out.push_str("\r\n")
+        }
+        r += 1u64
+    }
+    out.to_str() ?? ""
+}
+
+/// Remove continuation lines beyond the 6-line SWIFT limit on `:86:` tags,
+/// matching `mt940::sanitizers::strip_excess_tag86_lines`.
+pub fn strip_excess_tag86_lines(s: str) -> str {
+    let lines: Vec<str> = s.lines()
+    let total: u64 = lines.len()
+    if total == 0u64 {
+        return ""
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len() + 2u64)
+    let in_86: bool = false
+    let count_86: u64 = 0u64
+    let i: u64 = 0u64
+    while i < total {
+        let ln: str = lines[i]
+        if ln.starts_with(":86:") {
+            in_86 = true
+            count_86 = 1u64
+            out.push_str(ln)
+            out.push_str("\r\n")
+        } else if in_86 && !ln.starts_with(":") {
+            count_86 += 1u64
+            if count_86 <= 6u64 {
+                out.push_str(ln)
+                out.push_str("\r\n")
+            }
+        } else {
+            in_86 = false
+            count_86 = 0u64
+            out.push_str(ln)
+            out.push_str("\r\n")
+        }
+        i += 1u64
+    }
+    out.to_str() ?? ""
+}
+
+/// Run all three sanitizers (`to_swift_charset` -> `strip_stuff_between_messages`
+/// -> `strip_excess_tag86_lines`), matching `mt940::sanitizers::sanitize`.
+pub fn sanitize(s: str) -> str {
+    let s1: str = to_swift_charset(s)
+    let s2: str = strip_stuff_between_messages(s1)
+    strip_excess_tag86_lines(s2)
+}

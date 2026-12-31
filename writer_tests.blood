@@ -1,0 +1,269 @@
+/// Canonical serializer (`Mt940Writer` and zero-allocation `SliceMt940Writer`)
+/// round-trip and formatting tests for `mt940_swift`.
+namespace mt940_swift
+
+priv fn sample_statement() -> Statement fails { Mt940Error } {
+    let eur: Currency = Currency.from_str("EUR")?
+    let d1: Date = Date.new(2026u16, 6u8, 1u8)?
+    let d2: Date = Date.new(2026u16, 6u8, 2u8)?
+    let d3: Date = Date.new(2026u16, 6u8, 3u8)?
+
+    let s86: StructuredInfo86 = StructuredInfo86.new("166")
+    s86.posting_text = .Some("GUTSCHRIFT")
+    s86.prima_nota = .Some("0399")
+    s86.purpose = .Some("EREF+E2E-8801 SVWZ+Invoice 2026-8801 Payment from Example Corp")
+    s86.applicant_bin = .Some("COBADEFFXXX")
+    s86.applicant_iban = .Some("DE89370400440532013000")
+    s86.applicant_name = .Some("Example Corp Treasury GmbH")
+
+    let tx0: Transaction = Transaction {
+        value_date: d2,
+        entry_date: .Some(EntryDate { month: 6u8, day: 2u8 }),
+        credit_debit: .Credit,
+        funds_code: .Some(0x52u8),
+        amount: Amount.from_parts(1250u64, 50u64, 2u8)?,
+        tx_type_prefix: .N,
+        tx_type_code: .TRF,
+        customer_ref: "INV-8801",
+        bank_ref: .Some("BK2026060201"),
+        supplementary: .None,
+        info_86: .Some(.Structured { fields: s86 }),
+    }
+
+    let tx1: Transaction = Transaction {
+        value_date: d2,
+        entry_date: .None,
+        credit_debit: .Debit,
+        funds_code: .None,
+        amount: Amount.from_parts(45u64, 0u64, 2u8)?,
+        tx_type_prefix: .N,
+        tx_type_code: .CHG,
+        customer_ref: "FEES-06",
+        bank_ref: .None,
+        supplementary: .Some("MONTHLY WIRE FEE"),
+        info_86: .Some(.Plain { text: "Wire fee schedule\nTier A corporate" }),
+    }
+
+    let tx2: Transaction = Transaction {
+        value_date: d3,
+        entry_date: .Some(EntryDate { month: 6u8, day: 3u8 }),
+        credit_debit: .ReverseDebit,
+        funds_code: .Some(0x52u8),
+        amount: Amount.from_parts(15u64, 0u64, 2u8)?,
+        tx_type_prefix: .F,
+        tx_type_code: .RTI,
+        customer_ref: "REV-01",
+        bank_ref: .Some("BKREV99"),
+        supplementary: .None,
+        info_86: .None,
+    }
+
+    Statement {
+        transaction_ref: "STMT-20260603",
+        related_ref: .Some("REL-20260602"),
+        account_id: "DE44500105175407324931",
+        statement_no: StatementNo {
+            statement_no: 155u32,
+            sequence_no: .Some(1u32),
+            raw_statement: "00155",
+            raw_sequence: .Some("001"),
+        },
+        opening_balance: Balance {
+            kind: .Final,
+            credit_debit: .Credit,
+            date: d1,
+            currency: eur,
+            amount: Amount.from_parts(10000u64, 0u64, 2u8)?,
+        },
+        transactions: [tx0, tx1, tx2],
+        closing_balance: Balance {
+            kind: .Final,
+            credit_debit: .Credit,
+            date: d3,
+            currency: eur,
+            amount: Amount.from_parts(11220u64, 50u64, 2u8)?,
+        },
+        closing_available_balance: .Some(AvailableBalance {
+            credit_debit: .Credit,
+            date: d3,
+            currency: eur,
+            amount: Amount.from_parts(11200u64, 50u64, 2u8)?,
+        }),
+        forward_available_balances: [
+            AvailableBalance {
+                credit_debit: .Credit,
+                date: Date.new(2026u16, 6u8, 4u8)?,
+                currency: eur,
+                amount: Amount.from_parts(11500u64, 0u64, 2u8)?,
+            },
+        ],
+        account_owner_info: .Some(.Plain { text: "Corporate Treasury Statement" }),
+    }
+}
+
+test "writer_canonical_crlf_round_trip" {
+    let orig: Statement = sample_statement()?
+    assert orig.reconcile_balances()?.balanced
+
+    let encoded: str = format_statement(orig)?
+    assert encoded.contains("\r\n")
+    assert encoded.contains(":20:STMT-20260603\r\n")
+    assert encoded.contains(":60F:C260601EUR10000,00\r\n")
+    assert encoded.contains(":62F:C260603EUR11220,50\r\n")
+    assert encoded.contains(":64:C260603EUR11200,50\r\n")
+    assert encoded.contains(":65:C260604EUR11500,00\r\n")
+
+    let reparsed: Vec<Statement> = parse_mt940_str(encoded)?
+    assert reparsed.len() == 1u64
+    assert reparsed[0u64] == orig
+    assert reparsed[0u64].reconcile_balances()?.balanced
+}
+
+test "writer_lf_mode_round_trip" {
+    let orig: Statement = sample_statement()?
+    let w: Mt940Writer = Mt940Writer.with_options(WriterOptions.lf())
+    w.write_statement(orig)
+    let encoded: str = w.to_str()?
+    assert !encoded.contains("\r\n")
+    assert encoded.contains(":20:STMT-20260603\n")
+    let reparsed: Vec<Statement> = parse_mt940_str(encoded)?
+    assert reparsed.len() == 1u64
+    assert reparsed[0u64] == orig
+}
+
+test "writer_with_block_separator_round_trip_lenient_and_sanitized" {
+    let orig: Statement = sample_statement()?
+    // Drop trailing message-level :86: so `-` follows :65: (real SWIFT bank layout).
+    orig.account_owner_info = .None
+    let w: Mt940Writer = Mt940Writer.with_options(WriterOptions.with_separator())
+    w.write_statement(orig)
+    w.write_statement(orig)
+    let encoded: str = w.to_str()?
+    assert encoded.contains("\r\n-\r\n")
+
+    let lenient_res: Vec<Statement> = parse_mt940_lenient(encoded)?
+    assert lenient_res.len() == 2u64
+    assert lenient_res[0u64] == orig
+    assert lenient_res[1u64] == orig
+
+    let strict_sanitized: Vec<Statement> = parse_mt940_str(sanitize(encoded))?
+    assert strict_sanitized.len() == 2u64
+    assert strict_sanitized[0u64] == orig
+    assert strict_sanitized[1u64] == orig
+}
+
+test "writer_intermediate_balances_60m_62m_and_debit_balances" {
+    let usd: Currency = Currency.from_str("USD")?
+    let d: Date = Date.new(2026u16, 7u8, 15u8)?
+    let st: Statement = Statement {
+        transaction_ref: "INT-001",
+        related_ref: .None,
+        account_id: "US88100020003000",
+        statement_no: StatementNo {
+            statement_no: 7u32,
+            sequence_no: .Some(2u32),
+            raw_statement: "00007",
+            raw_sequence: .Some("002"),
+        },
+        opening_balance: Balance {
+            kind: .Intermediate,
+            credit_debit: .Debit,
+            date: d,
+            currency: usd,
+            amount: Amount.new(50000u64, 2u8),
+        },
+        transactions: [],
+        closing_balance: Balance {
+            kind: .Intermediate,
+            credit_debit: .Debit,
+            date: d,
+            currency: usd,
+            amount: Amount.new(50000u64, 2u8),
+        },
+        closing_available_balance: .None,
+        forward_available_balances: [],
+        account_owner_info: .None,
+    }
+    let out: str = format_statement(st)?
+    assert out.contains(":60M:D260715USD500,00\r\n")
+    assert out.contains(":62M:D260715USD500,00\r\n")
+    let parsed: Vec<Statement> = parse_mt940_str(out)?
+    assert parsed.len() == 1u64
+    assert parsed[0u64] == st
+}
+
+test "writer_clear_and_into_vec" {
+    let orig: Statement = sample_statement()?
+    let w: Mt940Writer = Mt940Writer.with_capacity(256u64, WriterOptions.canonical())
+    w.write_statement(orig)
+    let first_len: u64 = w.len()
+    assert first_len > 200u64
+    w.clear()
+    assert w.len() == 0u64
+    w.write_statement(orig)
+    assert w.len() == first_len
+    let vec: Vec<u8> = Mt940Writer.into_vec(move w)
+    assert vec.len() == first_len
+}
+
+test "slice_writer_round_trip_and_atomic_rollback_on_buffer_too_small" {
+    let dst: [u8; 512] = [0u8; 512]
+    let sw: SliceMt940Writer = SliceMt940Writer.new()
+    let eur: Currency = Currency.from_str("EUR")?
+    let d: Date = Date.new(2026u16, 8u8, 10u8)?
+
+    sw.write_tag_20(mut dst, "SLICE-01")?
+    sw.write_tag_25(mut dst, "DE1234567890")?
+    sw.write_tag_28c(mut dst, "00001", .Some("001"))?
+    sw.write_balance(
+        mut dst,
+        false,
+        Balance { kind: .Final, credit_debit: .Credit, date: d, currency: eur, amount: Amount.new(10000u64, 2u8) },
+    )?
+    sw.write_tx_line(
+        mut dst,
+        d,
+        .Some(EntryDate { month: 8u8, day: 10u8 }),
+        .Credit,
+        .Some(0x52u8),
+        Amount.new(2550u64, 2u8),
+        .N,
+        .TRF,
+        "CUST-1",
+        .Some("BANK-1"),
+        .Some("EXTRA INFO"),
+    )?
+    sw.write_tag_86_raw(mut dst, "166?00GUTSCHRIFT?20SVWZ+Zero alloc test")?
+    sw.write_balance(
+        mut dst,
+        true,
+        Balance { kind: .Final, credit_debit: .Credit, date: d, currency: eur, amount: Amount.new(12550u64, 2u8) },
+    )?
+    sw.write_available_balance(
+        mut dst,
+        false,
+        AvailableBalance { credit_debit: .Credit, date: d, currency: eur, amount: Amount.new(12550u64, 2u8) },
+    )?
+
+    let written: u64 = sw.written()
+    let stmts: Vec<Statement> = parse_mt940(dst[0u64..written])?
+    assert stmts.len() == 1u64
+    assert stmts[0u64].transaction_ref == "SLICE-01"
+    assert stmts[0u64].transactions.len() == 1u64
+    assert stmts[0u64].reconcile_balances()?.balanced
+
+    // Tiny destination triggers BufferTooSmall and atomically preserves `sw.pos`.
+    let tiny: [u8; 8] = [0u8; 8]
+    let sw2: SliceMt940Writer = SliceMt940Writer.new()
+    sw2.write_tag_20(mut tiny, "AB")?
+    let before: u64 = sw2.written()
+    assert before == 8u64
+    let failed_small: bool = try {
+        sw2.write_tag_25(mut tiny, "ACC")?
+        false
+    } catch {
+        Mt940Error { kind, .. } => kind == .BufferTooSmall,
+    }
+    assert failed_small
+    assert sw2.written() == before
+}

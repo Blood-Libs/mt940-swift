@@ -1,0 +1,707 @@
+/// Canonical SWIFT MT940 serializers:
+/// - `Mt940Writer`: owned `std.bytes.Bytes` writer supporting CRLF/LF line endings,
+///   comma decimal amounts, optional `-` block separators, and automatic 65-column
+///   wrapping for structured `:86:` ZKA subfields.
+/// - `SliceMt940Writer`: `@derive(Copy)` zero-allocation writer targeting caller
+///   `mut [u8]` buffers with atomic rollback on `BufferTooSmall`, proven under
+///   `@budget(max_heap_allocs: 0)`.
+namespace mt940_swift
+
+/// Line ending style for serialized MT940 output.
+@derive(Copy, Eq, Show)
+pub enum LineEnding {
+    /// Canonical SWIFT `\r\n`.
+    Crlf
+    /// Unix `\n`.
+    Lf
+}
+
+/// Formatting options for [[Mt940Writer]] and [[SliceMt940Writer]].
+@derive(Copy, Eq, Show)
+pub struct WriterOptions {
+    pub line_ending: LineEnding
+    /// Emit a trailing `-` SWIFT message terminator line after each statement.
+    pub write_block_separator: bool
+    /// Wrap structured `:86:` lines at 65 characters (standard SWIFT/ZKA limit).
+    pub wrap_tag86_at_65: bool
+}
+
+/// Default canonical SWIFT options (`\r\n`, no trailing `-`, wrap `:86:` at 65 chars).
+pub fn WriterOptions.canonical() -> WriterOptions {
+    WriterOptions {
+        line_ending: .Crlf,
+        write_block_separator: false,
+        wrap_tag86_at_65: true,
+    }
+}
+
+/// SWIFT options with trailing `-` block separator after each statement.
+pub fn WriterOptions.with_separator() -> WriterOptions {
+    WriterOptions {
+        line_ending: .Crlf,
+        write_block_separator: true,
+        wrap_tag86_at_65: true,
+    }
+}
+
+/// Unix LF options without trailing `-`.
+pub fn WriterOptions.lf() -> WriterOptions {
+    WriterOptions {
+        line_ending: .Lf,
+        write_block_separator: false,
+        wrap_tag86_at_65: true,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Stack Formatting Helpers (Zero-Alloc)
+// ---------------------------------------------------------------------------
+
+/// Format `val` (`0..=99`) as 2 zero-padded ASCII digits.
+@inline(always)
+priv fn digits2(val: u8) -> (u8, u8) {
+    let hi: u8 = (val / 10u8) % 10u8
+    let lo: u8 = val % 10u8
+    (0x30u8 + hi, 0x30u8 + lo)
+}
+
+/// Format an [[Amount]] into `dst` (must be `>= 24` bytes) as `<whole>,<frac>`
+/// preserving exact `scale`, returning the byte count written (0 heap allocs).
+priv fn format_amount_stack(amt: Amount, mut dst: [u8]) -> u64 {
+    let rev: [u8; 24] = [0u8; 24]
+    let m: u64 = amt.mantissa
+    let sc: u8 = amt.scale
+    let rlen: u64 = 0u64
+
+    // Emit fractional digits in reverse (exactly `sc` digits).
+    let fi: u8 = 0u8
+    while fi < sc {
+        let d: u8 = (m % 10u64).to_u8()
+        rev[rlen] = 0x30u8 + d
+        rlen += 1u64
+        m = m / 10u64
+        fi += 1u8
+    }
+    // Emit decimal comma ','.
+    rev[rlen] = 0x2Cu8
+    rlen += 1u64
+    // Emit integer digits (at least one '0').
+    if m == 0u64 {
+        rev[rlen] = 0x30u8
+        rlen += 1u64
+    } else {
+        while m > 0u64 {
+            let d: u8 = (m % 10u64).to_u8()
+            rev[rlen] = 0x30u8 + d
+            rlen += 1u64
+            m = m / 10u64
+        }
+    }
+    // Reverse into `dst`.
+    let w: u64 = 0u64
+    while w < rlen {
+        dst[w] = rev[rlen - 1u64 - w]
+        w += 1u64
+    }
+    rlen
+}
+
+/// Format `Date` as 6-byte `YYMMDD` into `dst[0..6]`.
+@inline
+priv fn format_date6_stack(dt: Date, mut dst: [u8]) {
+    let yy: u8 = (dt.year % 100u16).to_u8()
+    let (y0, y1): (u8, u8) = digits2(yy)
+    let (m0, m1): (u8, u8) = digits2(dt.month)
+    let (d0, d1): (u8, u8) = digits2(dt.day)
+    dst[0u64] = y0
+    dst[1u64] = y1
+    dst[2u64] = m0
+    dst[3u64] = m1
+    dst[4u64] = d0
+    dst[5u64] = d1
+}
+
+/// Format `EntryDate` as 4-byte `MMDD` into `dst[0..4]`.
+@inline
+priv fn format_date4_stack(ed: EntryDate, mut dst: [u8]) {
+    let (m0, m1): (u8, u8) = digits2(ed.month)
+    let (d0, d1): (u8, u8) = digits2(ed.day)
+    dst[0u64] = m0
+    dst[1u64] = m1
+    dst[2u64] = d0
+    dst[3u64] = d1
+}
+
+// ---------------------------------------------------------------------------
+// Owned Writer (`Mt940Writer`)
+// ---------------------------------------------------------------------------
+
+/// Owned canonical SWIFT MT940 serializer writing into `std.bytes.Bytes`.
+pub struct Mt940Writer {
+    pub buf: std.bytes.Bytes
+    pub opts: WriterOptions
+}
+
+/// Construct a new [[Mt940Writer]] with canonical SWIFT options (`\r\n`).
+pub fn Mt940Writer.new() -> Mt940Writer {
+    Mt940Writer {
+        buf: std.bytes.Bytes.new(),
+        opts: WriterOptions.canonical(),
+    }
+}
+
+/// Construct a new [[Mt940Writer]] with custom [[WriterOptions]].
+pub fn Mt940Writer.with_options(opts: WriterOptions) -> Mt940Writer {
+    Mt940Writer {
+        buf: std.bytes.Bytes.new(),
+        opts: opts,
+    }
+}
+
+/// Construct a new [[Mt940Writer]] with preallocated byte capacity.
+pub fn Mt940Writer.with_capacity(cap: u64, opts: WriterOptions) -> Mt940Writer {
+    Mt940Writer {
+        buf: std.bytes.Bytes.with_capacity(cap),
+        opts: opts,
+    }
+}
+
+/// Return the number of bytes written so far.
+@inline(always)
+pub fn Mt940Writer.len(w: Mt940Writer) -> u64 {
+    w.buf.len()
+}
+
+/// Reset the writer buffer while keeping allocated capacity.
+pub fn Mt940Writer.clear(mut w: Mt940Writer) {
+    w.buf.clear()
+}
+
+/// Borrow the serialized bytes.
+@inline(always)
+pub fn Mt940Writer.view_of(w: Mt940Writer) -> [u8] from { w } {
+    w.buf.view_of()
+}
+
+/// Convert the serialized output to an owned `str`.
+pub fn Mt940Writer.to_str(w: Mt940Writer) -> str fails { Mt940Error } {
+    w.buf.to_str() catch {
+        std.Malformed { .. } => fail Mt940Error.new(.InvalidUtf8, 0u64, 0u64, .None),
+    }
+}
+
+/// Consume `w` and return its backing `Vec<u8>`.
+pub fn Mt940Writer.into_vec(move w: Mt940Writer) -> Vec<u8> {
+    std.bytes.Bytes.into_vec(move w.buf)
+}
+
+@inline
+priv fn Mt940Writer.push_eol(mut w: Mt940Writer) {
+    match w.opts.line_ending {
+        .Crlf => w.buf.push_str("\r\n"),
+        .Lf => w.buf.push_byte(0x0Au8),
+    }
+}
+
+/// Write a `Balance` payload (`(C|D)YYMMDDCCC<amount>`) without tag header or EOL.
+priv fn Mt940Writer.push_balance_body(
+    mut w: Mt940Writer,
+    cd: CreditDebit,
+    dt: Date,
+    ccy: Currency,
+    amt: Amount,
+) {
+    let cd_b: u8 = if cd.is_credit_effect() { 0x43u8 } else { 0x44u8 }
+    w.buf.push_byte(cd_b)
+    let d6: [u8; 6] = [0u8; 6]
+    format_date6_stack(dt, mut d6)
+    w.buf.push_bytes(d6)
+    w.buf.push_byte(ccy.b0)
+    w.buf.push_byte(ccy.b1)
+    w.buf.push_byte(ccy.b2)
+    let ab: [u8; 24] = [0u8; 24]
+    let alen: u64 = format_amount_stack(amt, mut ab)
+    w.buf.push_bytes(ab[0u64..alen])
+}
+
+/// Append a ZKA `?DD<value>` subfield to `flat` bytes, splitting long values
+/// across consecutive tags `base_code..=max_code` in 27-byte chunks if needed.
+priv fn push_zka_chunked(
+    mut flat: std.bytes.Bytes,
+    base_code: u8,
+    max_code: u8,
+    text: str,
+) {
+    let bs: [u8] = text
+    let n: u64 = bs.len()
+    if n == 0u64 {
+        return
+    }
+    let single_slot: bool = base_code == max_code
+    if single_slot || n <= 27u64 {
+        let (c0, c1): (u8, u8) = digits2(base_code)
+        flat.push_byte(0x3Fu8)
+        flat.push_byte(c0)
+        flat.push_byte(c1)
+        flat.push_bytes(bs)
+        return
+    }
+    let p: u64 = 0u64
+    let code: u8 = base_code
+    while p < n {
+        let (c0, c1): (u8, u8) = digits2(code)
+        flat.push_byte(0x3Fu8)
+        flat.push_byte(c0)
+        flat.push_byte(c1)
+        let chunk_end: u64 = if code == max_code || p + 27u64 >= n { n } else { p + 27u64 }
+        flat.push_bytes(bs[p..chunk_end])
+        p = chunk_end
+        if code < max_code {
+            code += 1u8
+        }
+    }
+}
+
+/// Serialize a `:86:` [[Info86]] tag (Plain or Structured ZKA).
+pub fn Mt940Writer.write_info_86(mut w: Mt940Writer, info: Info86) {
+    match info {
+        .Plain { text } => {
+            w.buf.push_str(":86:")
+            let bs: [u8] = text
+            let n: u64 = bs.len()
+            let i: u64 = 0u64
+            while i < n {
+                let b: u8 = bs[i]
+                if b == 0x0Au8 {
+                    w.push_eol()
+                } else if b != 0x0Du8 {
+                    w.buf.push_byte(b)
+                }
+                i += 1u64
+            }
+            w.push_eol()
+        }
+        .Structured { fields } => {
+            let flat: std.bytes.Bytes = std.bytes.Bytes.with_capacity(192u64)
+            flat.push_str(fields.transaction_code)
+            if fields.posting_text is .Some(v) { push_zka_chunked(mut flat, 0u8, 0u8, v) }
+            if fields.prima_nota is .Some(v) { push_zka_chunked(mut flat, 10u8, 10u8, v) }
+            if fields.unknown11 is .Some(v) { push_zka_chunked(mut flat, 11u8, 11u8, v) }
+            if fields.purpose is .Some(v) { push_zka_chunked(mut flat, 20u8, 29u8, v) }
+            if fields.applicant_bin is .Some(v) { push_zka_chunked(mut flat, 30u8, 30u8, v) }
+            if fields.applicant_iban is .Some(v) { push_zka_chunked(mut flat, 31u8, 31u8, v) }
+            if fields.applicant_name is .Some(v) { push_zka_chunked(mut flat, 32u8, 33u8, v) }
+            if fields.return_debit_notes is .Some(v) { push_zka_chunked(mut flat, 34u8, 34u8, v) }
+            if fields.recipient_name is .Some(v) { push_zka_chunked(mut flat, 35u8, 35u8, v) }
+            if fields.unknown38 is .Some(v) { push_zka_chunked(mut flat, 38u8, 38u8, v) }
+            if fields.additional_purpose is .Some(v) { push_zka_chunked(mut flat, 60u8, 62u8, v) }
+            if fields.unknown70 is .Some(v) { push_zka_chunked(mut flat, 70u8, 79u8, v) }
+
+            let raw: [u8] = flat.view_of()
+            let total: u64 = raw.len()
+            w.buf.push_str(":86:")
+            if !w.opts.wrap_tag86_at_65 || total <= 65u64 {
+                w.buf.push_bytes(raw)
+                w.push_eol()
+            } else {
+                let p: u64 = 0u64
+                while p < total {
+                    let nxt: u64 = if p + 65u64 < total { p + 65u64 } else { total }
+                    w.buf.push_bytes(raw[p..nxt])
+                    w.push_eol()
+                    p = nxt
+                }
+            }
+        }
+    }
+}
+
+/// Serialize one `:61:` transaction line and its optional `:86:` info block.
+pub fn Mt940Writer.write_transaction(mut w: Mt940Writer, tx: Transaction) {
+    w.buf.push_str(":61:")
+    let d6: [u8; 6] = [0u8; 6]
+    format_date6_stack(tx.value_date, mut d6)
+    w.buf.push_bytes(d6)
+    if tx.entry_date is .Some(ed) {
+        let d4: [u8; 4] = [0u8; 4]
+        format_date4_stack(ed, mut d4)
+        w.buf.push_bytes(d4)
+    }
+    w.buf.push_str(tx.credit_debit.as_wire_str())
+    if tx.funds_code is .Some(fc) {
+        w.buf.push_byte(fc)
+    }
+    let ab: [u8; 24] = [0u8; 24]
+    let alen: u64 = format_amount_stack(tx.amount, mut ab)
+    w.buf.push_bytes(ab[0u64..alen])
+    w.buf.push_byte(tx.tx_type_prefix.as_byte())
+    let c3: [u8; 3] = tx.tx_type_code.to_bytes3()
+    w.buf.push_bytes(c3)
+    w.buf.push_str(tx.customer_ref)
+    if tx.bank_ref is .Some(br) {
+        w.buf.push_str("//")
+        w.buf.push_str(br)
+    }
+    if tx.supplementary is .Some(sup) {
+        w.push_eol()
+        w.buf.push_str(sup)
+    }
+    w.push_eol()
+    if tx.info_86 is .Some(info) {
+        w.write_info_86(info)
+    }
+}
+
+/// Serialize a complete SWIFT MT940 [[Statement]].
+pub fn Mt940Writer.write_statement(mut w: Mt940Writer, stmt: Statement) {
+    // :20:
+    w.buf.push_str(":20:")
+    w.buf.push_str(stmt.transaction_ref)
+    w.push_eol()
+
+    // :21: (optional)
+    if stmt.related_ref is .Some(rel) {
+        w.buf.push_str(":21:")
+        w.buf.push_str(rel)
+        w.push_eol()
+    }
+
+    // :25:
+    w.buf.push_str(":25:")
+    w.buf.push_str(stmt.account_id)
+    w.push_eol()
+
+    // :28C:
+    w.buf.push_str(":28C:")
+    if !stmt.statement_no.raw_statement.is_empty() {
+        w.buf.push_str(stmt.statement_no.raw_statement)
+    } else {
+        w.buf.push_u64(stmt.statement_no.statement_no.to_u64())
+    }
+    if stmt.statement_no.raw_sequence is .Some(rq) {
+        w.buf.push_byte(0x2Fu8)
+        w.buf.push_str(rq)
+    } else if stmt.statement_no.sequence_no is .Some(qn) {
+        w.buf.push_byte(0x2Fu8)
+        w.buf.push_u64(qn.to_u64())
+    }
+    w.push_eol()
+
+    // :60F: or :60M:
+    if stmt.opening_balance.is_intermediate() {
+        w.buf.push_str(":60M:")
+    } else {
+        w.buf.push_str(":60F:")
+    }
+    w.push_balance_body(
+        stmt.opening_balance.credit_debit,
+        stmt.opening_balance.date,
+        stmt.opening_balance.currency,
+        stmt.opening_balance.amount,
+    )
+    w.push_eol()
+
+    // :61: + :86:
+    let n: u64 = stmt.transactions.len()
+    let i: u64 = 0u64
+    while i < n {
+        w.write_transaction(stmt.transactions[i])
+        i += 1u64
+    }
+
+    // :62F: or :62M:
+    if stmt.closing_balance.is_intermediate() {
+        w.buf.push_str(":62M:")
+    } else {
+        w.buf.push_str(":62F:")
+    }
+    w.push_balance_body(
+        stmt.closing_balance.credit_debit,
+        stmt.closing_balance.date,
+        stmt.closing_balance.currency,
+        stmt.closing_balance.amount,
+    )
+    w.push_eol()
+
+    // :64: (optional)
+    if stmt.closing_available_balance is .Some(ab64) {
+        w.buf.push_str(":64:")
+        w.push_balance_body(ab64.credit_debit, ab64.date, ab64.currency, ab64.amount)
+        w.push_eol()
+    }
+
+    // :65: (optional, repeatable)
+    let fcount: u64 = stmt.forward_available_balances.len()
+    let fi: u64 = 0u64
+    while fi < fcount {
+        let ab65: AvailableBalance = stmt.forward_available_balances[fi]
+        w.buf.push_str(":65:")
+        w.push_balance_body(ab65.credit_debit, ab65.date, ab65.currency, ab65.amount)
+        w.push_eol()
+        fi += 1u64
+    }
+
+    // Message-level :86: (optional)
+    if stmt.account_owner_info is .Some(minfo) {
+        w.write_info_86(minfo)
+    }
+
+    if w.opts.write_block_separator {
+        w.buf.push_byte(0x2Du8)
+        w.push_eol()
+    }
+}
+
+/// Serialize a list of SWIFT MT940 [[Statement]]s.
+pub fn Mt940Writer.write_statements(mut w: Mt940Writer, stmts: Vec<Statement>) {
+    let n: u64 = stmts.len()
+    let i: u64 = 0u64
+    while i < n {
+        w.write_statement(stmts[i])
+        i += 1u64
+    }
+}
+
+/// Convenience helper serializing a single [[Statement]] into a canonical SWIFT string.
+pub fn format_statement(stmt: Statement) -> str fails { Mt940Error } {
+    let w: Mt940Writer = Mt940Writer.new()
+    w.write_statement(stmt)
+    w.to_str()?
+}
+
+/// Convenience helper serializing multiple [[Statement]]s into a canonical SWIFT string.
+pub fn format_statements(stmts: Vec<Statement>) -> str fails { Mt940Error } {
+    let w: Mt940Writer = Mt940Writer.new()
+    w.write_statements(stmts)
+    w.to_str()?
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc Slice Writer (`SliceMt940Writer`, `@derive(Copy)`, 0 heap allocs)
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation SWIFT MT940 serializer writing directly into a caller-provided
+/// `mut [u8]` slice with atomic rollback on `.BufferTooSmall`.
+@derive(Copy, Eq, Show)
+pub struct SliceMt940Writer {
+    pub pos: u64
+    pub opts: WriterOptions
+}
+
+/// Construct a canonical [[SliceMt940Writer]] (`\r\n`).
+pub fn SliceMt940Writer.new() -> SliceMt940Writer {
+    SliceMt940Writer { pos: 0u64, opts: WriterOptions.canonical() }
+}
+
+/// Construct a [[SliceMt940Writer]] with custom [[WriterOptions]].
+pub fn SliceMt940Writer.with_options(opts: WriterOptions) -> SliceMt940Writer {
+    SliceMt940Writer { pos: 0u64, opts: opts }
+}
+
+/// Number of bytes written into the destination slice.
+@inline(always)
+pub fn SliceMt940Writer.written(w: SliceMt940Writer) -> u64 {
+    w.pos
+}
+
+/// Reset write cursor to `0`.
+@inline(always)
+pub fn SliceMt940Writer.reset(mut w: SliceMt940Writer) {
+    w.pos = 0u64
+}
+
+@inline
+priv fn slice_put_byte(mut w: SliceMt940Writer, mut dst: [u8], b: u8) fails { Mt940Error } {
+    if w.pos >= dst.len() {
+        fail Mt940Error.buffer_too_small(w.pos)
+    }
+    dst[w.pos] = b
+    w.pos += 1u64
+}
+
+@inline
+priv fn slice_put_bytes(mut w: SliceMt940Writer, mut dst: [u8], src: [u8]) fails { Mt940Error } {
+    let n: u64 = src.len()
+    if w.pos + n > dst.len() {
+        fail Mt940Error.buffer_too_small(w.pos)
+    }
+    let i: u64 = 0u64
+    while i < n {
+        dst[w.pos + i] = src[i]
+        i += 1u64
+    }
+    w.pos += n
+}
+
+@inline
+priv fn slice_put_eol(mut w: SliceMt940Writer, mut dst: [u8]) fails { Mt940Error } {
+    match w.opts.line_ending {
+        .Crlf => slice_put_bytes(mut w, mut dst, "\r\n")?,
+        .Lf => slice_put_byte(mut w, mut dst, 0x0Au8)?,
+    }
+}
+
+/// Write `:20:<tx_ref>` into `dst` (atomic rollback on `BufferTooSmall`, 0 heap allocs).
+pub fn SliceMt940Writer.write_tag_20(mut w: SliceMt940Writer, mut dst: [u8], tx_ref: [u8]) fails { Mt940Error } {
+    let saved: u64 = w.pos
+    errdefer { w.pos = saved }
+    slice_put_bytes(mut w, mut dst, ":20:")?
+    slice_put_bytes(mut w, mut dst, tx_ref)?
+    slice_put_eol(mut w, mut dst)?
+}
+
+/// Write `:25:<account_id>` into `dst` (0 heap allocs).
+pub fn SliceMt940Writer.write_tag_25(mut w: SliceMt940Writer, mut dst: [u8], account_id: [u8]) fails { Mt940Error } {
+    let saved: u64 = w.pos
+    errdefer { w.pos = saved }
+    slice_put_bytes(mut w, mut dst, ":25:")?
+    slice_put_bytes(mut w, mut dst, account_id)?
+    slice_put_eol(mut w, mut dst)?
+}
+
+/// Write `:28C:<stmt_no>[/<seq_no>]` into `dst` (0 heap allocs).
+pub fn SliceMt940Writer.write_tag_28c(
+    mut w: SliceMt940Writer,
+    mut dst: [u8],
+    stmt_no: [u8],
+    seq_no: Option<[u8]>,
+) fails { Mt940Error } {
+    let saved: u64 = w.pos
+    errdefer { w.pos = saved }
+    slice_put_bytes(mut w, mut dst, ":28C:")?
+    slice_put_bytes(mut w, mut dst, stmt_no)?
+    if seq_no is .Some(sq) {
+        slice_put_byte(mut w, mut dst, 0x2Fu8)?
+        slice_put_bytes(mut w, mut dst, sq)?
+    }
+    slice_put_eol(mut w, mut dst)?
+}
+
+/// Write `:60F:` / `:60M:` or `:62F:` / `:62M:` balance into `dst` (0 heap allocs).
+pub fn SliceMt940Writer.write_balance(
+    mut w: SliceMt940Writer,
+    mut dst: [u8],
+    is_closing: bool,
+    bal: Balance,
+) fails { Mt940Error } {
+    let saved: u64 = w.pos
+    errdefer { w.pos = saved }
+    if is_closing {
+        if bal.is_intermediate() {
+            slice_put_bytes(mut w, mut dst, ":62M:")?
+        } else {
+            slice_put_bytes(mut w, mut dst, ":62F:")?
+        }
+    } else {
+        if bal.is_intermediate() {
+            slice_put_bytes(mut w, mut dst, ":60M:")?
+        } else {
+            slice_put_bytes(mut w, mut dst, ":60F:")?
+        }
+    }
+    let cd_b: u8 = if bal.credit_debit.is_credit_effect() { 0x43u8 } else { 0x44u8 }
+    slice_put_byte(mut w, mut dst, cd_b)?
+    let d6: [u8; 6] = [0u8; 6]
+    format_date6_stack(bal.date, mut d6)
+    slice_put_bytes(mut w, mut dst, d6)?
+    slice_put_byte(mut w, mut dst, bal.currency.b0)?
+    slice_put_byte(mut w, mut dst, bal.currency.b1)?
+    slice_put_byte(mut w, mut dst, bal.currency.b2)?
+    let ab: [u8; 24] = [0u8; 24]
+    let alen: u64 = format_amount_stack(bal.amount, mut ab)
+    slice_put_bytes(mut w, mut dst, ab[0u64..alen])?
+    slice_put_eol(mut w, mut dst)?
+}
+
+/// Write `:64:` or `:65:` available balance into `dst` (0 heap allocs).
+pub fn SliceMt940Writer.write_available_balance(
+    mut w: SliceMt940Writer,
+    mut dst: [u8],
+    is_forward: bool,
+    bal: AvailableBalance,
+) fails { Mt940Error } {
+    let saved: u64 = w.pos
+    errdefer { w.pos = saved }
+    if is_forward {
+        slice_put_bytes(mut w, mut dst, ":65:")?
+    } else {
+        slice_put_bytes(mut w, mut dst, ":64:")?
+    }
+    let cd_b: u8 = if bal.credit_debit.is_credit_effect() { 0x43u8 } else { 0x44u8 }
+    slice_put_byte(mut w, mut dst, cd_b)?
+    let d6: [u8; 6] = [0u8; 6]
+    format_date6_stack(bal.date, mut d6)
+    slice_put_bytes(mut w, mut dst, d6)?
+    slice_put_byte(mut w, mut dst, bal.currency.b0)?
+    slice_put_byte(mut w, mut dst, bal.currency.b1)?
+    slice_put_byte(mut w, mut dst, bal.currency.b2)?
+    let ab: [u8; 24] = [0u8; 24]
+    let alen: u64 = format_amount_stack(bal.amount, mut ab)
+    slice_put_bytes(mut w, mut dst, ab[0u64..alen])?
+    slice_put_eol(mut w, mut dst)?
+}
+
+/// Write a `:61:` transaction line from zero-alloc fields into `dst` (0 heap allocs).
+pub fn SliceMt940Writer.write_tx_line(
+    mut w: SliceMt940Writer,
+    mut dst: [u8],
+    value_date: Date,
+    entry_date: Option<EntryDate>,
+    cd: CreditDebit,
+    funds_code: Option<u8>,
+    amount: Amount,
+    tx_prefix: TxTypePrefix,
+    tx_code: TxTypeCode,
+    customer_ref: [u8],
+    bank_ref: Option<[u8]>,
+    supplementary: Option<[u8]>,
+) fails { Mt940Error } {
+    let saved: u64 = w.pos
+    errdefer { w.pos = saved }
+    slice_put_bytes(mut w, mut dst, ":61:")?
+    let d6: [u8; 6] = [0u8; 6]
+    format_date6_stack(value_date, mut d6)
+    slice_put_bytes(mut w, mut dst, d6)?
+    if entry_date is .Some(ed) {
+        let d4: [u8; 4] = [0u8; 4]
+        format_date4_stack(ed, mut d4)
+        slice_put_bytes(mut w, mut dst, d4)?
+    }
+    slice_put_bytes(mut w, mut dst, cd.as_wire_str())?
+    if funds_code is .Some(fc) {
+        slice_put_byte(mut w, mut dst, fc)?
+    }
+    let ab: [u8; 24] = [0u8; 24]
+    let alen: u64 = format_amount_stack(amount, mut ab)
+    slice_put_bytes(mut w, mut dst, ab[0u64..alen])?
+    slice_put_byte(mut w, mut dst, tx_prefix.as_byte())?
+    let c3: [u8; 3] = tx_code.to_bytes3()
+    slice_put_bytes(mut w, mut dst, c3)?
+    slice_put_bytes(mut w, mut dst, customer_ref)?
+    if bank_ref is .Some(br) {
+        slice_put_bytes(mut w, mut dst, "//")?
+        slice_put_bytes(mut w, mut dst, br)?
+    }
+    if supplementary is .Some(sup) {
+        slice_put_eol(mut w, mut dst)?
+        slice_put_bytes(mut w, mut dst, sup)?
+    }
+    slice_put_eol(mut w, mut dst)?
+}
+
+/// Write a plain or pre-formatted `:86:` line block into `dst` (0 heap allocs).
+pub fn SliceMt940Writer.write_tag_86_raw(mut w: SliceMt940Writer, mut dst: [u8], text: [u8]) fails { Mt940Error } {
+    let saved: u64 = w.pos
+    errdefer { w.pos = saved }
+    slice_put_bytes(mut w, mut dst, ":86:")?
+    slice_put_bytes(mut w, mut dst, text)?
+    slice_put_eol(mut w, mut dst)?
+}
+
+/// Write trailing `-` SWIFT message terminator line into `dst` (0 heap allocs).
+pub fn SliceMt940Writer.write_separator(mut w: SliceMt940Writer, mut dst: [u8]) fails { Mt940Error } {
+    let saved: u64 = w.pos
+    errdefer { w.pos = saved }
+    slice_put_byte(mut w, mut dst, 0x2Du8)?
+    slice_put_eol(mut w, mut dst)?
+}

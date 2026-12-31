@@ -1,0 +1,26 @@
+/// Pure Blood zero-allocation SWIFT MT940 (Customer Statement Message) & SEPA/ZKA
+/// `:86:` bank statement parser, streaming scanner, balance reconciler, sanitizers,
+/// and canonical encoder, with full parity against Rust `mt940 1.1.1`.
+///
+/// Features:
+/// - Exact financial primitives (`Date`, `EntryDate`, `CreditDebit`, `BalanceKind`,
+///   `Currency`, `Amount` fixed-point mantissa/scale + exact minor-unit arithmetic,
+///   `Balance`, `AvailableBalance`, `StatementNo`, `TxTypeCode`, `StructuredInfo86`,
+///   `SepaTags`, `Transaction`, `Statement`, and `reconcile_balances`).
+/// - Zero-allocation SIMD streaming (`Mt940TagIter`, `Mt940Stream`,
+///   `Subfield86Iter`, `SepaTagIter`, `scan_mt940_summary`, `fold_mt940_stream`)
+///   proven under `@budget(max_heap_allocs: 0)`.
+/// - Full owned DOM (`parse_mt940`, `parse_mt940_str`, `parse_mt940_with_options`,
+///   `parse_fields`) plus upstream-compatible sanitizers (`sanitize`,
+///   `to_swift_charset`, `strip_stuff_between_messages`, `strip_excess_tag86_lines`).
+/// - Canonical SWIFT MT940 writers: `Mt940Writer` (`std.bytes.Bytes`) and
+///   zero-allocation `SliceMt940Writer` (`mut [u8]`, `@budget(max_heap_allocs: 0)`).
+///
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies,
+/// freestanding `wasm32-unknown-unknown` compatible.
+Package {
+    name: "mt940_swift"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

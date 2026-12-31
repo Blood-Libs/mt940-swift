@@ -1,0 +1,742 @@
+/// Unit and upstream-parity test suite for `mt940_swift` covering real bank
+/// fixtures from `svenstaro/mt940-rs 1.1.1`, all SWIFT MT940 tags, SEPA/ZKA
+/// `:86:` subfields and tags, exact balance reconciliation, sanitizers, and
+/// strict error cases.
+namespace mt940_swift
+
+// ---------------------------------------------------------------------------
+// 1. Upstream Doc Example & Real Bank Fixtures (`mt940 1.1.1`)
+// ---------------------------------------------------------------------------
+
+test "parse_upstream_doc_example" {
+    let input: str = ":20:3996-11-11111111\r\n:25:DABADKKK/111111-11111111\r\n:28C:00001/001\r\n:60F:C090924EUR54484,04\r\n:61:0909250925DR583,92NMSC1110030403010139//1234\r\n:86:11100304030101391234\r\nBeneficiary name\r\nSomething else\r\n:61:0910010930DR62,60NCHGcustomer id//bank id\r\n:86:Fees according to advice\r\n:62F:C090930EUR53126,94\r\n:64:C090930EUR53189,31\r\n\r\n"
+    let stmts: Vec<Statement> = parse_mt940_str(input)?
+    assert stmts.len() == 1u64
+
+    let s: Statement = stmts[0u64]
+    assert s.transaction_ref == "3996-11-11111111"
+    assert s.related_ref is .None
+    assert s.account_id == "DABADKKK/111111-11111111"
+    assert s.statement_no.statement_no == 1u32
+    assert s.statement_no.sequence_no == .Some(1u32)
+    assert s.statement_no.raw_statement == "00001"
+    assert s.statement_no.raw_sequence == .Some("001")
+
+    assert !s.opening_balance.is_intermediate()
+    assert s.opening_balance.credit_debit == .Credit
+    assert s.opening_balance.date == Date { year: 2009u16, month: 9u8, day: 24u8 }
+    assert s.opening_balance.currency.eq_str("EUR")
+    assert s.opening_balance.amount == Amount.new(5448404u64, 2u8)
+
+    assert s.transactions.len() == 2u64
+    let t0: Transaction = s.transactions[0u64]
+    assert t0.value_date == Date { year: 2009u16, month: 9u8, day: 25u8 }
+    assert t0.entry_date == .Some(EntryDate { month: 9u8, day: 25u8 })
+    assert t0.credit_debit == .Debit
+    assert t0.funds_code == .Some(0x52u8)
+    assert t0.amount == Amount.new(58392u64, 2u8)
+    assert t0.tx_type_prefix == .N
+    assert t0.tx_type_code == .MSC
+    assert t0.customer_ref == "1110030403010139"
+    assert t0.bank_ref == .Some("1234")
+    assert t0.supplementary is .None
+    assert t0.info_86 == .Some(.Plain { text: "11100304030101391234\nBeneficiary name\nSomething else" })
+
+    let t1: Transaction = s.transactions[1u64]
+    assert t1.value_date == Date { year: 2009u16, month: 10u8, day: 1u8 }
+    assert t1.resolved_entry_date()? == .Some(Date { year: 2009u16, month: 9u8, day: 30u8 })
+    assert t1.credit_debit == .Debit
+    assert t1.amount == Amount.new(6260u64, 2u8)
+    assert t1.tx_type_code == .CHG
+    assert t1.customer_ref == "customer id"
+    assert t1.bank_ref == .Some("bank id")
+    assert t1.info_86 == .Some(.Plain { text: "Fees according to advice" })
+
+    assert s.closing_balance.amount == Amount.new(5312694u64, 2u8)
+    assert s.closing_available_balance is .Some(_)
+    let .Some(ab) = s.closing_available_balance else { assert false }
+    assert ab.amount == Amount.new(5318931u64, 2u8)
+    assert s.forward_available_balance() is .None
+}
+
+test "parse_cmxl_mt940_1_structured_86_and_reconcile" {
+    let input: str = ":20:1234567\n:21:9876543210\n:25:10020030/1234567\n:28C:5/1\n:60F:C021101EUR2187,95\n:61:0211011102DR800,NSTONONREF//55555\n:86:008?00DAUERAUFTRAG?100599?20Miete November?3010020030?31234567?32MUELLER?34339\n:61:0211021102CR3000,NTRFNONREF//55555\n:86:051?00UEBERWEISUNG?100599?20Gehalt Oktob\ner\n?21Firma\nMustermann\nGmbH?3050060400?31084756\n4700?32MUELLER?34339\n:62F:C021130EUR4387,95\n"
+    let stmts: Vec<Statement> = parse_mt940_str(input)?
+    assert stmts.len() == 1u64
+    let s: Statement = stmts[0u64]
+    assert s.transaction_ref == "1234567"
+    assert s.related_ref == .Some("9876543210")
+    assert s.statement_no.statement_no == 5u32
+    assert s.statement_no.sequence_no == .Some(1u32)
+    assert s.transactions.len() == 2u64
+
+    // First tx: 800, (scale 0)
+    assert s.transactions[0u64].amount == Amount.new(800u64, 0u8)
+    assert s.transactions[0u64].amount.to_cents()? == 80000i64
+    assert s.transactions[0u64].tx_type_code == .STO
+
+    // Second tx: multiline broken words inside ?20/?21/?31 stripped of \n
+    let .Some(info1) = s.transactions[1u64].info_86 else { assert false }
+    match info1 {
+        .Structured { fields } => {
+            assert fields.transaction_code == "051"
+            assert fields.posting_text == .Some("UEBERWEISUNG")
+            assert fields.prima_nota == .Some("0599")
+            assert fields.purpose == .Some("Gehalt OktoberFirmaMustermannGmbH")
+            assert fields.applicant_bin == .Some("50060400")
+            assert fields.applicant_iban == .Some("0847564700")
+            assert fields.applicant_name == .Some("MUELLER")
+            assert fields.return_debit_notes == .Some("339")
+        }
+        .Plain { .. } => assert false,
+    }
+
+    // 2187.95 - 800.00 + 3000.00 = 4387.95
+    let rec: ReconciliationReport = s.reconcile_balances()?
+    assert rec.balanced
+    assert rec.scale == 2u8
+    assert rec.opening_minor == 218795i64
+    assert rec.tx_net_minor == 220000i64
+    assert rec.expected_closing_minor == 438795i64
+    assert rec.actual_closing_minor == 438795i64
+    assert rec.discrepancy_minor == 0i64
+}
+
+test "parse_sepa_snippet_split_subfield_code_and_sepa_tags" {
+    // Mirrors betterplace/sepa_snippet.sta including `-` separator and `?2\n2` split across lines.
+    let raw: str = ":20:T089414086000001\r\n:25:50880050/0194787400888\r\n:28C:00004/00001\r\n:60F:C070903EUR766656,49\r\n:61:0709070904CR50990,05NTRFNONREF//0724710333343453\r\n:86:166?00GUTSCHRIFT?100399?20EREF+EndToEndId TFNR 22 004?21 00001?22\r\nSVWZ+Verw CTSc-01 BC-PPP TF?23Nr 22 004?30DRESDEFF508?31DE1450880\r\n0500194785000?32KARL?33        KAUFMANN?70Empfaenger Marta Metzge\r\nr\r\n:61:0709040904DR1500,00NTRFKREF+//536D80EFEC56ACF8\r\n:86:191?00SEPA-UEBERW?100399?20KREF+TFNr 01022 MSGID CTSc-?2101 EBB?2\r\n2MTLG:SEPA-Ueberweisungsauft?23rag Datei mit 0000001 Zahlu?24ngen\r\n:62F:C070904EUR816146,54\r\n:64:C070904EUR559614,51\r\n-\r\n:20:T089414096000001\r\n:25:50880050/0194791600888\r\n:28C:00004/00001\r\n:60F:D070903EUR1970431,87\r\n:61:0709040904DR0,08NTRFTFNr 40001 MSGID//0724710345316116\r\n:86:159?00RETOURE?100399?20EREF+TFNR 40001 00005?21MTLG:Grund nicht s\r\npezifizie?22rt Reject aus SEPA-Ueberwei?23sungsauftrag?34914\r\n:62F:D070904EUR1970431,95\r\n-\r\n"
+
+    // Strict without sanitize fails because `-` is appended to :64: / :62F:.
+    let strict_err: bool = try {
+        let _ = parse_mt940_str(raw)?
+        false
+    } catch {
+        Mt940Error { .. } => true,
+    }
+    assert strict_err
+
+    // Lenient parses directly with `-` separators!
+    let lenient_stmts: Vec<Statement> = parse_mt940_lenient(raw)?
+    assert lenient_stmts.len() == 2u64
+
+    // Sanitized + strict also succeeds with exact parity!
+    let clean: str = sanitize(raw)
+    let stmts: Vec<Statement> = parse_mt940_str(clean)?
+    assert stmts.len() == 2u64
+    assert stmts == lenient_stmts
+
+    // Verify split `?2\r\n2` subfield and SEPA tags
+    let .Some(i0) = stmts[0u64].transactions[0u64].info_86 else { assert false }
+    match i0 {
+        .Structured { fields } => {
+            assert fields.transaction_code == "166"
+            assert fields.purpose == .Some("EREF+EndToEndId TFNR 22 004 00001SVWZ+Verw CTSc-01 BC-PPP TFNr 22 004")
+            assert fields.applicant_iban == .Some("DE14508800500194785000")
+            assert fields.applicant_name == .Some("KARL        KAUFMANN")
+            assert fields.unknown70 == .Some("Empfaenger Marta Metzger")
+            let sepa: SepaTags = fields.sepa_tags()
+            assert sepa.eref == .Some("EndToEndId TFNR 22 004 00001")
+            assert sepa.svwz == .Some("Verw CTSc-01 BC-PPP TFNr 22 004")
+        }
+        .Plain { .. } => assert false,
+    }
+
+    let .Some(i1) = stmts[0u64].transactions[1u64].info_86 else { assert false }
+    match i1 {
+        .Structured { fields } => {
+            assert fields.transaction_code == "191"
+            assert fields.purpose == .Some("KREF+TFNr 01022 MSGID CTSc-01 EBBMTLG:SEPA-Ueberweisungsauftrag Datei mit 0000001 Zahlungen")
+        }
+        .Plain { .. } => assert false,
+    }
+
+    // Both statements reconcile cleanly (including debit opening/closing balance on stmt 2!)
+    assert stmts[0u64].reconcile_balances()?.balanced
+    let rec2: ReconciliationReport = stmts[1u64].reconcile_balances()?
+    assert rec2.balanced
+    assert rec2.opening_minor == -197043187i64
+    assert rec2.actual_closing_minor == -197043195i64
+}
+
+test "parse_danskebank_preamble_intermediate_60m_62m_and_header_86" {
+    let input: str = "This is an examplefile\r\n\r\n------------------------------\r\n:20:3996-1234567890\r\n:25:DABADKKK/1234567890\r\n:28C:00012/001\r\n:60F:C091015DKK612129,81\r\n:86:For your inform. IBAN no.: DK5030001234567890\r\n:86:DABADKKK                                                 \r\n:61:0910161016DK100,00NMSCDBT.banktesten--//-\r\n:86:DBT.banktesten---\r\n:61:0910161016CK500,00FINTRente\r\n:62M:C091016DKK612529,81\r\n:20:3996-1234567890\r\n:25:DABADKKK/1234567890\r\n:28C:00012/002\r\n:60M:C091016DKK612529,81\r\n:61:0910161016CK1000,00NMSCBankfee EHI 1\r\n:62F:C091016DKK613529,81\r\n:64:C091016DKK613529,81\r\n"
+    let stmts: Vec<Statement> = parse_mt940_str(input)?
+    assert stmts.len() == 2u64
+    assert !stmts[0u64].opening_balance.is_intermediate()
+    assert stmts[0u64].closing_balance.is_intermediate()
+    assert stmts[1u64].opening_balance.is_intermediate()
+    assert !stmts[1u64].closing_balance.is_intermediate()
+    assert stmts[0u64].transactions[0u64].customer_ref == "DBT.banktesten--"
+    assert stmts[0u64].transactions[0u64].bank_ref == .Some("-")
+    assert stmts[0u64].transactions[1u64].tx_type_prefix == .F
+    assert stmts[0u64].transactions[1u64].tx_type_code == .INT
+    assert stmts[0u64].reconcile_balances()?.balanced
+    assert stmts[1u64].reconcile_balances()?.balanced
+}
+
+test "parse_sparkasse_issue_51_with_colon_time_and_sanitization" {
+    let raw: str = ":20:STARTUMSE\n:25:20752041/0291593375\n:28C:00000/001\n:60F:C181126EUR13564,13\n:61:1811271127DR16,69NDDTNONREF\n:86:Lorem ipsum dolor sit amet, consetetur sadipscing elitr, seda\ndiam nonumy eirmod tempor invidunt ut labore et dolore magna alda\nquyam erat, sed diam voluptua. At vero eos et accusam et justo da\nuo dolores et ea rebum. 20:44:45 clita kasd gubergren, no sea tak\na sanctus est Lorem ipsum dolor sit amet.\n:61:1811271127DR5,00N033NONREF\n:86:however, some ümläuté and öther stüff för some rëäsön\nwhich the bank didn't escape\n:62F:C181127EUR13542,44\n"
+    let clean: str = sanitize(raw)
+    let stmts: Vec<Statement> = parse_mt940_str(clean)?
+    assert stmts.len() == 1u64
+    let t0: Transaction = stmts[0u64].transactions[0u64]
+    assert t0.tx_type_code == .DDT
+    let .Some(info0) = t0.info_86 else { assert false }
+    match info0 {
+        .Plain { text } => assert text.contains("20:44:45 clita"),
+        .Structured { .. } => assert false,
+    }
+    let t1: Transaction = stmts[0u64].transactions[1u64]
+    assert t1.tx_type_code == .NonStandard { b0: 0x30u8, b1: 0x33u8, b2: 0x33u8 }
+    assert t1.tx_type_code.to_code_str() == "033"
+    assert t1.info_86 == .Some(.Plain { text: "however, some umlaute and other stuff for some reason\nwhich the bank didn.t escape" })
+    assert stmts[0u64].reconcile_balances()?.balanced
+}
+
+// ---------------------------------------------------------------------------
+// 2. Balance Formats, Amounts, Dates, Credit/Debit/Reversals
+// ---------------------------------------------------------------------------
+
+test "tag_60_amount_variants_matching_upstream_rstest" {
+    let cases: [(str, u64, u8, i64); 8] = [
+        ("380115,12", 38011512u64, 2u8, 38011512i64),
+        ("380115,1", 3801151u64, 1u8, 38011510i64),
+        ("380115,", 380115u64, 0u8, 38011500i64),
+        ("0,12", 12u64, 2u8, 12i64),
+        ("00,12", 12u64, 2u8, 12i64),
+        ("001,12", 112u64, 2u8, 112i64),
+        ("0,", 0u64, 0u8, 0i64),
+        ("00000,00", 0u64, 2u8, 0i64),
+    ]
+    let i: u64 = 0u64
+    while i < 8u64 {
+        let (amt_s, exp_m, exp_sc, exp_cents): (str, u64, u8, i64) = cases[i]
+        let doc: str = ":20:REF1\n:25:ACC1\n:28C:1\n:60F:C100318EUR$amt_s\n:62F:C100318EUR$amt_s\n"
+        let stmts: Vec<Statement> = parse_mt940_str(doc)?
+        let bal: Balance = stmts[0u64].opening_balance
+        assert bal.date == Date { year: 2010u16, month: 3u8, day: 18u8 }
+        assert bal.currency.eq_str("EUR")
+        assert bal.amount.mantissa == exp_m
+        assert bal.amount.scale == exp_sc
+        assert bal.amount.to_cents()? == exp_cents
+        assert stmts[0u64].reconcile_balances()?.balanced
+        i += 1u64
+    }
+}
+
+test "amount_value_eq_normalized_and_parts" {
+    let a1: Amount = Amount.from_parts(50u64, 0u64, 2u8)?
+    let a2: Amount = Amount.from_parts(50u64, 0u64, 1u8)?
+    let a3: Amount = Amount.from_parts(50u64, 0u64, 0u8)?
+    assert a1.value_eq(a2)
+    assert a1.value_eq(a3)
+    assert a1.whole() == 50u64
+    assert a1.frac() == 0u64
+    assert a1.normalized() == Amount.new(50u64, 0u8)
+
+    let b: Amount = Amount.from_parts(1234u64, 5u64, 2u8)?
+    assert b.mantissa == 123405u64
+    assert b.whole() == 1234u64
+    assert b.frac() == 5u64
+    assert b.to_cents()? == 123405i64
+    assert b.to_minor_units(3u8)? == 1234050i64
+}
+
+test "credit_debit_rc_rd_and_reconciliation_sign_flip" {
+    // Opening: +100.00 (C)
+    // Tx 1: D 150.00 -> -50.00
+    // Tx 2: RC 25.50 (reversal of credit -> debit effect -25.50) -> -75.50
+    // Tx 3: RD 40.00 (reversal of debit -> credit effect +40.00) -> -35.50
+    // Tx 4: C 10.50 -> -25.00 (D 25,00)
+    let doc: str = ":20:REVTEST\r\n:25:DE89370400440532013000\r\n:28C:00010/001\r\n:60F:C260101EUR100,00\r\n:61:2601020102DR150,00NTRFINV001\r\n:61:2601020102RCR25,50NRTIREV001\r\n:61:2601020102RDR40,00NRTIREV002\r\n:61:260102C10,50NTRFINV002\r\n:62F:D260102EUR25,00\r\n"
+    let stmts: Vec<Statement> = parse_mt940_str(doc)?
+    let s: Statement = stmts[0u64]
+    assert s.transactions.len() == 4u64
+    assert s.transactions[0u64].credit_debit == .Debit
+    assert s.transactions[1u64].credit_debit == .ReverseCredit
+    assert s.transactions[1u64].funds_code == .Some(0x52u8)
+    assert s.transactions[1u64].credit_debit.sign() == -1i64
+    assert s.transactions[2u64].credit_debit == .ReverseDebit
+    assert s.transactions[2u64].funds_code == .Some(0x52u8)
+    assert s.transactions[2u64].credit_debit.sign() == 1i64
+    assert s.transactions[3u64].entry_date is .None
+    assert s.transactions[3u64].funds_code is .None
+
+    let rec: ReconciliationReport = s.reconcile_balances()?
+    assert rec.balanced
+    assert rec.opening_minor == 10000i64
+    assert rec.tx_net_minor == -12500i64
+    assert rec.expected_closing_minor == -2500i64
+    assert rec.actual_closing_minor == -2500i64
+    assert rec.credit_count == 1u64
+    assert rec.debit_count == 1u64
+    assert rec.reversal_count == 2u64
+}
+
+test "reconcile_balances_detects_discrepancy" {
+    let doc: str = ":20:BADBAL\n:25:ACC01\n:28C:1\n:60F:C260101EUR100,00\n:61:260101C50,00NTRFA\n:62F:C260101EUR149,99\n"
+    let stmts: Vec<Statement> = parse_mt940_str(doc)?
+    let rec: ReconciliationReport = stmts[0u64].reconcile_balances()?
+    assert !rec.balanced
+    assert rec.expected_closing_minor == 15000i64
+    assert rec.actual_closing_minor == 14999i64
+    assert rec.discrepancy_minor == -1i64
+}
+
+test "tag_61_optional_combinations_and_supplementary_details" {
+    let doc: str = ":20:TAG61OPT\r\n:25:CH9300762011623852957\r\n:28C:00001\r\n:60F:C260201CHF1000,00\r\n:61:260201CN50,00NDISNONREF\r\n:61:2602020202D25,00NTRFREF123//BANK999\r\nEXTRA LINE DETAILS 34 CHARS MAX\r\n:61:260203C10,00FCHQCHECK01\r\nSUPP WITHOUT BANK REF\r\n:62F:C260203CHF1035,00\r\n"
+    let stmts: Vec<Statement> = parse_mt940_str(doc)?
+    let s: Statement = stmts[0u64]
+    assert s.statement_no.sequence_no is .None
+    assert s.transactions.len() == 3u64
+
+    // Tx 0: no entry_date, funds_code='N', no bank_ref, no supplementary
+    assert s.transactions[0u64].entry_date is .None
+    assert s.transactions[0u64].funds_code == .Some(0x4Eu8)
+    assert s.transactions[0u64].tx_type_code == .DIS
+    assert s.transactions[0u64].customer_ref == "NONREF"
+    assert s.transactions[0u64].bank_ref is .None
+    assert s.transactions[0u64].supplementary is .None
+
+    // Tx 1: entry_date, no funds_code, bank_ref, supplementary
+    assert s.transactions[1u64].entry_date == .Some(EntryDate { month: 2u8, day: 2u8 })
+    assert s.transactions[1u64].funds_code is .None
+    assert s.transactions[1u64].bank_ref == .Some("BANK999")
+    assert s.transactions[1u64].supplementary == .Some("EXTRA LINE DETAILS 34 CHARS MAX")
+
+    // Tx 2: F prefix, NonStandard CHQ, supplementary without bank_ref
+    assert s.transactions[2u64].tx_type_prefix == .F
+    assert s.transactions[2u64].tx_type_code.to_code_str() == "CHQ"
+    assert s.transactions[2u64].bank_ref is .None
+    assert s.transactions[2u64].supplementary == .Some("SUPP WITHOUT BANK REF")
+
+    assert s.reconcile_balances()?.balanced
+}
+
+test "multiple_65_forward_balances_and_message_level_86" {
+    let doc: str = ":20:FWDTEST\r\n:25:GB29NWBK60161331926819\r\n:28C:00015/001\r\n:60F:C260301GBP5000,00\r\n:61:260301C200,00NTRFINV1\r\n:86:Part one \r\n:86:part two\r\n:62F:C260301GBP5200,00\r\n:64:C260301GBP5150,00\r\n:65:C260302GBP5300,00\r\n:65:C260303GBP5450,00\r\n:86:Account footer line 1\r\nAccount footer line 2\r\n"
+    let stmts: Vec<Statement> = parse_mt940_str(doc)?
+    assert stmts.len() == 1u64
+    let s: Statement = stmts[0u64]
+    assert s.transactions[0u64].info_86 == .Some(.Plain { text: "Part onepart two" })
+    assert s.forward_available_balances.len() == 2u64
+    assert s.forward_available_balances[0u64].amount == Amount.new(530000u64, 2u8)
+    let .Some(last_fwd) = s.forward_available_balance() else { assert false }
+    assert last_fwd.amount == Amount.new(545000u64, 2u8)
+    assert s.account_owner_info == .Some(.Plain { text: "Account footer line 1\nAccount footer line 2" })
+}
+
+test "tag_86_all_zka_subfields_00_to_79_and_sepa_tags" {
+    let doc: str = ":20:ZKATEST\n:25:DE44500105175407324931\n:28C:00001/001\n:60F:C260401EUR1000,00\n:61:260401CR250,00NDDTMANDATE1//BK1\n:86:105?00SEPA LASTSCHRIFT?109310?11EXT11?20EREF+E2E-2026-01 ?21MREF+\nMND-991 ?22CRED+DE98ZZZ09999999999 ?23SVWZ+Invoice 2026-4401?30CO\nBADEFFXXX?31DE89370400440532013000?32Example Corp ?33Treasury Gmb\nH?34000?35Recipient AG?38X38?60ABWA+Ultimate Debtor ?61ABWE+Ultim\nate Creditor?62 Extra62?63 Extra63?70Info70\n:62F:C260401EUR1250,00\n"
+
+    // Strict rejects `?63` (matching mt940 1.1.1 UnknownSubfieldError("63"))!
+    let strict_res: bool = try {
+        let _ = parse_mt940_str(doc)?
+        false
+    } catch {
+        Mt940Error { kind, .. } => kind == .UnknownSubfield,
+    }
+    assert strict_res
+
+    // Lenient accepts `?63` and parses all ZKA subfields + SEPA tags!
+    let stmts: Vec<Statement> = parse_mt940_lenient(doc)?
+    let .Some(info) = stmts[0u64].transactions[0u64].info_86 else { assert false }
+    match info {
+        .Structured { fields } => {
+            assert fields.transaction_code == "105"
+            assert fields.posting_text == .Some("SEPA LASTSCHRIFT")
+            assert fields.prima_nota == .Some("9310")
+            assert fields.unknown11 == .Some("EXT11")
+            assert fields.applicant_bin == .Some("COBADEFFXXX")
+            assert fields.applicant_iban == .Some("DE89370400440532013000")
+            assert fields.applicant_name == .Some("Example Corp Treasury GmbH")
+            assert fields.return_debit_notes == .Some("000")
+            assert fields.recipient_name == .Some("Recipient AG")
+            assert fields.unknown38 == .Some("X38")
+            assert fields.additional_purpose == .Some("ABWA+Ultimate Debtor ABWE+Ultimate Creditor Extra62 Extra63")
+            assert fields.unknown70 == .Some("Info70")
+
+            let sepa: SepaTags = fields.sepa_tags()
+            assert sepa.eref == .Some("E2E-2026-01")
+            assert sepa.mref == .Some("MND-991")
+            assert sepa.cred == .Some("DE98ZZZ09999999999")
+            assert sepa.svwz == .Some("Invoice 2026-4401")
+            assert sepa.abwa == .Some("Ultimate Debtor")
+            assert sepa.abwe == .Some("Ultimate Creditor Extra62 Extra63")
+        }
+        .Plain { .. } => assert false,
+    }
+}
+
+test "parse_fields_first_pass_matches_upstream" {
+    let input: str = "ignored stuff in front\r\nblah blah\r\n:123:something\r\n:456:something else\r\n:789:even with\r\nnew line\r\nlike this\r\n:012:and then more stuff\r\n\r\n"
+    let fs: Vec<RawField> = parse_fields(input)?
+    assert fs.len() == 4u64
+    assert fs[0u64] == RawField.new("123", "something")
+    assert fs[1u64] == RawField.new("456", "something else")
+    assert fs[2u64] == RawField.new("789", "even with\nnew line\nlike this")
+    assert fs[3u64] == RawField.new("012", "and then more stuff")
+}
+
+test "entry_date_year_resolution_and_leap_years" {
+    assert Date.is_leap_year(2024u16)
+    assert !Date.is_leap_year(2025u16)
+    assert !Date.is_leap_year(1900u16)
+    assert Date.is_leap_year(2000u16)
+    assert Date.is_valid(2024u16, 2u8, 29u8)
+    assert !Date.is_valid(2025u16, 2u8, 29u8)
+
+    let vd: Date = Date.new(2025u16, 12u8, 31u8)?
+    let ed: EntryDate = EntryDate.new_for_year(2025u16, 1u8, 2u8)?
+    assert ed.resolve_year(vd)? == Date { year: 2025u16, month: 1u8, day: 2u8 }
+    assert ed.resolve_nearest_year(vd)? == Date { year: 2026u16, month: 1u8, day: 2u8 }
+
+    let vd_jan: Date = Date.new(2026u16, 1u8, 2u8)?
+    let ed_dec: EntryDate = EntryDate.new_for_year(2026u16, 12u8, 31u8)?
+    assert ed_dec.resolve_nearest_year(vd_jan)? == Date { year: 2025u16, month: 12u8, day: 31u8 }
+}
+
+test "tx_type_code_all_57_standard_codes_round_trip" {
+    let codes: [str; 57] = [
+        "BNK", "BOE", "BRF", "CAR", "CAS", "CHG", "CHK", "CLR", "CMI", "CMN",
+        "CMP", "CMS", "CMT", "CMZ", "COL", "COM", "CPN", "DCR", "DDT", "DIS",
+        "DIV", "EQA", "EXT", "FEX", "INT", "LBX", "LDP", "MAR", "MAT", "MGT",
+        "MSC", "NWI", "ODC", "OPT", "PCH", "POP", "PRN", "REC", "RED", "RIG",
+        "RTI", "SAL", "SEC", "SLE", "STO", "STP", "SUB", "SWP", "TAX", "TCK",
+        "TCM", "TRA", "TRF", "TRN", "UWC", "VDA", "WAR",
+    ]
+    let i: u64 = 0u64
+    while i < 57u64 {
+        let bs: [u8] = codes[i]
+        let tc: TxTypeCode = TxTypeCode.from_bytes3(bs[0u64], bs[1u64], bs[2u64])
+        assert !(tc is .NonStandard { .. })
+        assert tc.to_code_str() == codes[i]
+        i += 1u64
+    }
+    let ns: TxTypeCode = TxTypeCode.from_bytes3(0x30u8, 0x32u8, 0x34u8)
+    assert ns is .NonStandard { .. }
+    assert ns.to_code_str() == "024"
+}
+
+// ---------------------------------------------------------------------------
+// 3. Sanitizers Tests (Parity with `mt940::sanitizers`)
+// ---------------------------------------------------------------------------
+
+test "sanitizer_to_swift_charset_german_and_symbols" {
+    assert to_swift_charset("hällö waß íst lös") == "hallo wass ist los"
+    assert to_swift_charset("äö===hallo===") == "ao...hallo..."
+    assert to_swift_charset("a!b=c_d@e") == "a.b.c.d.e"
+    assert to_swift_charset("åáéíóúëß") == "aaeiouess"
+}
+
+test "sanitizer_strip_stuff_between_messages_and_excess_86" {
+    let input: str = ":86:asdasdads\r\n------\r\n:20:vvvvv\r\n:86:hello\r\nmulti line string\r\nhere is ok\r\n:64:end of message\r\nstuff between messages\r\nshould be removed\r\n:20:aaaaa\r\n:64:some more\r\n--\r\n"
+    let stripped: str = strip_stuff_between_messages(input)
+    assert !stripped.contains("------")
+    assert !stripped.contains("stuff between messages")
+    assert !stripped.contains("--")
+    assert stripped.contains("multi line string")
+
+    let long86: str = ":20:REF1\r\n:25:ACC1\r\n:28C:1\r\n:60F:C260101EUR10,00\r\n:61:260101C5,00NTRFA\r\n:86:line1\r\nline2\r\nline3\r\nline4\r\nline5\r\nline6\r\nline7-cut\r\nline8-cut\r\n:62F:C260101EUR15,00\r\n"
+    let cut: str = strip_excess_tag86_lines(long86)
+    assert cut.contains("line6")
+    assert !cut.contains("line7-cut")
+    let stmts: Vec<Statement> = parse_mt940_str(cut)?
+    assert stmts.len() == 1u64
+}
+
+// ---------------------------------------------------------------------------
+// 4. Upstream Special-Case Error Tests (`tests/integration_tests_mt940.rs`)
+// ---------------------------------------------------------------------------
+
+test "error_no_tag_20_and_invalid_statement" {
+    let err1: Mt940ErrorKind = try {
+        let _ = parse_mt940_str("http://example.com")?
+        .EmptyInput
+    } catch {
+        Mt940Error { kind, .. } => kind,
+    }
+    assert err1 == .MissingRequiredTag
+
+    let err2: Mt940ErrorKind = try {
+        let _ = parse_mt940_str("1\n2\n3\n4\n5\n")?
+        .EmptyInput
+    } catch {
+        Mt940Error { kind, .. } => kind,
+    }
+    assert err2 == .MissingRequiredTag
+}
+
+test "error_february_30_rejected" {
+    let doc: str = "\r\n:20:STARTUMSE\r\n:25:12345678/1020304050\r\n:28C:00000/001\r\n:60F:C160229EUR1200,00\r\n:61:1602300301DR6,00N024NONREF\r\n:62F:C160301EUR1194,00\r\n"
+    let err: Mt940ErrorKind = try {
+        let _ = parse_mt940_str(doc)?
+        .EmptyInput
+    } catch {
+        Mt940Error { kind, .. } => kind,
+    }
+    assert err == .InvalidDate
+}
+
+test "error_incomplete_tag_61_missing_customer_ref" {
+    let doc: str = ":20:STARTUMS\n:25:12345678/1020304050\n:28C:0\n:60F:C170914EUR12345,12\n:61:170914D233,15NMSC\n:62F:C170914EUR12345,98\n"
+    let err: Mt940ErrorKind = try {
+        let _ = parse_mt940_str(doc)?
+        .EmptyInput
+    } catch {
+        Mt940Error { kind, .. } => kind,
+    }
+    assert err == .InvalidFieldFormat
+}
+
+test "error_overly_long_tag_86_exceeds_6_lines" {
+    let doc: str = ":20:STARTUMS\n:25:12345678/1020304050\n:28C:0\n:60F:C170914EUR12345,12\n:61:170914D233,15NMSCASDAD//QEE\n:86:line1\nline2\nline3\nline4\nline5\nline6\nline7\n:62F:C170914EUR12111,97\n"
+    let err: Mt940ErrorKind = try {
+        let _ = parse_mt940_str(doc)?
+        .EmptyInput
+    } catch {
+        Mt940Error { kind, .. } => kind,
+    }
+    assert err == .Tag86LimitExceeded
+}
+
+test "error_unexpected_tag_and_unknown_tag" {
+    // Missing :25: between :20: and :28C:
+    let doc_unexp: str = ":20:STARTUMSE\r\n:28C:00000/001\r\n:60F:C160229EUR1200,00\r\n:62F:C160301EUR1200,00\r\n"
+    let err1: Mt940ErrorKind = try {
+        let _ = parse_mt940_str(doc_unexp)?
+        .EmptyInput
+    } catch {
+        Mt940Error { kind, .. } => kind,
+    }
+    assert err1 == .UnexpectedTag
+
+    // Unknown tag :12:
+    let doc_unk: str = ":20:STARTUMSE\r\n:25:12345678/1020304050\r\n:28C:00000/001\r\n:60F:C160229EUR1200,00\r\n:12:11\r\n:62F:C160301EUR1200,00\r\n"
+    let err2: Mt940ErrorKind = try {
+        let _ = parse_mt940_str(doc_unk)?
+        .EmptyInput
+    } catch {
+        Mt940Error { kind, .. } => kind,
+    }
+    assert err2 == .UnknownTag
+}
+
+test "error_invalid_utf8_and_invalid_amount" {
+    let bad_utf8: [u8; 6] = [0x3Au8, 0x32u8, 0x30u8, 0x3Au8, 0xFFu8, 0xFEu8]
+    let err1: Mt940ErrorKind = try {
+        let _ = parse_mt940(bad_utf8)?
+        .EmptyInput
+    } catch {
+        Mt940Error { kind, .. } => kind,
+    }
+    assert err1 == .InvalidUtf8
+
+    let no_comma: str = ":20:REF\n:25:ACC\n:28C:1\n:60F:C260101EUR100\n:62F:C260101EUR100,00\n"
+    let err2: Mt940ErrorKind = try {
+        let _ = parse_mt940_str(no_comma)?
+        .EmptyInput
+    } catch {
+        Mt940Error { kind, .. } => kind,
+    }
+    assert err2 == .InvalidAmount
+
+    let two_commas: str = ":20:REF\n:25:ACC\n:28C:1\n:60F:C260101EUR1,0,0\n:62F:C260101EUR100,00\n"
+    let err3: Mt940ErrorKind = try {
+        let _ = parse_mt940_str(two_commas)?
+        .EmptyInput
+    } catch {
+        Mt940Error { kind, .. } => kind,
+    }
+    assert err3 == .InvalidAmount
+}
+
+test "error_missing_closing_balance_and_invalid_swift_char" {
+    let no_62: str = ":20:REF\n:25:ACC\n:28C:1\n:60F:C260101EUR100,00\n"
+    let err1: Mt940ErrorKind = try {
+        let _ = parse_mt940_str(no_62)?
+        .EmptyInput
+    } catch {
+        Mt940Error { kind, .. } => kind,
+    }
+    assert err1 == .MissingRequiredTag
+
+    let bad_char: str = ":20:REF_BAD\n:25:ACC\n:28C:1\n:60F:C260101EUR100,00\n:62F:C260101EUR100,00\n"
+    let err2: Mt940ErrorKind = try {
+        let _ = parse_mt940_str(bad_char)?
+        .EmptyInput
+    } catch {
+        Mt940Error { kind, .. } => kind,
+    }
+    assert err2 == .InvalidSwiftChar
+}
+
+test "lenient_s_tx_prefix_and_legacy_tag_28" {
+    let doc: str = ":20:SWIFT103\n:25:US00123456789\n:28:00042\n:60F:C260501USD2000,00\n:61:260501C500,00S103WIRE99//FED123\n:62F:C260501USD2500,00\n"
+    let strict_err: bool = try {
+        let _ = parse_mt940_str(doc)?
+        false
+    } catch {
+        Mt940Error { kind, .. } => kind == .InvalidTransactionType,
+    }
+    assert strict_err
+
+    let stmts: Vec<Statement> = parse_mt940_lenient(doc)?
+    assert stmts[0u64].statement_no.statement_no == 42u32
+    assert stmts[0u64].transactions[0u64].tx_type_prefix == .S
+    assert stmts[0u64].transactions[0u64].tx_type_code.to_code_str() == "103"
+    assert stmts[0u64].reconcile_balances()?.balanced
+}
+
+// ---------------------------------------------------------------------------
+// 5. Additional Real-Bank Edge Cases & Numeric Safety
+// ---------------------------------------------------------------------------
+
+test "parse_rabobank_iban_leading_zeros_and_padded_customer_ref" {
+    let doc: str = ":20:940S130101\r\n:25:NL71RABO0123456789\r\n:28C:0\r\n:60F:C130101EUR000000001000,00\r\n:61:130101D000000000025,00N102EREF            \r\nNL70ABNA0987654321\r\n:86:/EREF/01-01-2013 12:00 0030000987654321/BENM//NAME/CONTRA ACCOUN\r\nT HOLDER/REMI//ISDT/2013-07-11\r\n:61:130102D000000000010,00N154NONREF          \r\nP001234567\r\n:86:/BENM//NAME/JOHN DOE/REMI/Reference 201301234/ISDT/2013-01-02\r\n:62F:C130108EUR000000000965,00\r\n"
+    let stmts: Vec<Statement> = parse_mt940_str(doc)?
+    assert stmts.len() == 1u64
+    let s: Statement = stmts[0u64]
+    assert s.opening_balance.amount == Amount.new(100000u64, 2u8)
+    assert s.transactions.len() == 2u64
+    assert s.transactions[0u64].amount == Amount.new(2500u64, 2u8)
+    assert s.transactions[0u64].supplementary == .Some("NL70ABNA0987654321")
+    assert s.transactions[1u64].amount == Amount.new(1000u64, 2u8)
+    assert s.transactions[1u64].supplementary == .Some("P001234567")
+    assert s.reconcile_balances()?.balanced
+}
+
+test "parse_abnamro_multi_message_with_inter_message_headers" {
+    let raw: str = "ABNANL2A\r\n940\r\nABNANL2A\r\n:20:ABN AMRO BANK NV\r\n:25:517852257\r\n:28C:19321/1\r\n:60F:C110522EUR3236,28\r\n:61:1105240524D9,N192NONREF\r\n:86:GIRO 428428 KPN\r\n:61:1105220523D11,8N426NONREF\r\n:86:BEA NR:XXX1234\r\n:62F:C110523EUR3215,48\r\n-\r\nABNANL2A\r\n940\r\nABNANL2A\r\n:20:ABN AMRO BANK NV\r\n:25:517852257\r\n:28C:19322/1\r\n:60M:C110523EUR3215,48\r\n:61:1105240524D15,N426NONREF\r\n:86:MYCOM DEN HAAG\r\n:62M:C110524EUR3200,48\r\n"
+    let clean: str = sanitize(raw)
+    let stmts: Vec<Statement> = parse_mt940_str(clean)?
+    assert stmts.len() == 2u64
+    assert stmts[0u64].transactions[0u64].amount == Amount.new(9u64, 0u8)
+    assert stmts[0u64].transactions[1u64].amount == Amount.new(118u64, 1u8)
+    assert stmts[0u64].reconcile_balances()?.balanced
+    assert stmts[1u64].reconcile_balances()?.balanced
+}
+
+test "parse_ing_with_message_level_86_and_trailing_trailer" {
+    let raw: str = "0000 01INGBNL2AXXXX00001\r\n940 00\r\n:20:MPBZ\r\n:25:0001234567\r\n:28C:000\r\n:60F:C100722EUR100,00\r\n:61:100722D25,03NTRFNONREF\r\n:86:RC AFREKENING BETALINGSVERKEER\r\n:61:100723C1,00NTRFNONREF\r\n:86:0111111111 Hr S Marechal\r\nROSMALEN\r\n:62F:C100723EUR75,97\r\n:86:D000001C000001D25,03C1,00\r\n"
+    let stmts: Vec<Statement> = parse_mt940_str(raw)?
+    assert stmts.len() == 1u64
+    assert stmts[0u64].account_owner_info == .Some(.Plain { text: "D000001C000001D25,03C1,00" })
+    assert stmts[0u64].reconcile_balances()?.balanced
+}
+
+test "sanitizer_strip_stuff_preserves_trailing_lines_when_last_tag_is_86" {
+    let input: str = ":20:vvvvv\r\n:86:hello\r\nmulti line string\r\nhere is ok\r\n--\r\n"
+    let stripped: str = strip_stuff_between_messages(input)
+    assert stripped.contains("--")
+}
+
+test "tag_86_fallback_to_plain_on_empty_subfield_or_lonely_question" {
+    // `?20?21foo` has an empty `?20` value -> falls back to Plain (exact mt940.pest parity).
+    let doc1: str = ":20:Q1\n:25:ACC\n:28C:1\n:60F:C260101EUR10,00\n:61:260101C1,00NTRFA\n:86:166?20?21foo\n:62F:C260101EUR11,00\n"
+    let s1: Vec<Statement> = parse_mt940_str(doc1)?
+    assert s1[0u64].transactions[0u64].info_86 == .Some(.Plain { text: "166?20?21foo" })
+
+    // Structured value containing a literal `?` NOT followed by 2 digits stays part of the subfield!
+    let doc2: str = ":20:Q2\n:25:ACC\n:28C:1\n:60F:C260101EUR10,00\n:61:260101C1,00NTRFA\n:86:166?00PAYMENT?20Invoice? Yes?30COBADEFFXXX\n:62F:C260101EUR11,00\n"
+    let s2: Vec<Statement> = parse_mt940_str(doc2)?
+    let .Some(i2) = s2[0u64].transactions[0u64].info_86 else { assert false }
+    match i2 {
+        .Structured { fields } => {
+            assert fields.posting_text == .Some("PAYMENT")
+            assert fields.purpose == .Some("Invoice? Yes")
+            assert fields.applicant_bin == .Some("COBADEFFXXX")
+        }
+        .Plain { .. } => assert false,
+    }
+}
+
+test "tag_86_structured_replaces_preceding_plain_and_ignores_following" {
+    let doc: str = ":20:M86\n:25:ACC\n:28C:1\n:60F:C260101EUR10,00\n:61:260101C1,00NTRFA\n:86:initial plain\n:86:166?00FIRST?20Purpose A\n:86:ignored trailing plain\n:62F:C260101EUR11,00\n"
+    let stmts: Vec<Statement> = parse_mt940_str(doc)?
+    let .Some(info) = stmts[0u64].transactions[0u64].info_86 else { assert false }
+    match info {
+        .Structured { fields } => {
+            assert fields.transaction_code == "166"
+            assert fields.posting_text == .Some("FIRST")
+            assert fields.purpose == .Some("Purpose A")
+        }
+        .Plain { .. } => assert false,
+    }
+    // Streaming fold must match owned DOM fold for this exact merge sequence!
+    let init: u64 = 0xcbf2_9ce4_8422_2325u64
+    let (h_stream, _, _): (u64, u64, u64) = fold_mt940_stream(doc, init)?
+    assert h_stream == fold_owned_statements(stmts, init)
+}
+
+test "statement_with_zero_transactions_reconciles" {
+    let doc: str = ":20:ZERO-TX\r\n:25:CH9300762011623852957\r\n:28C:00001/001\r\n:60F:C260501CHF0,00\r\n:62F:C260501CHF0,00\r\n"
+    let stmts: Vec<Statement> = parse_mt940_str(doc)?
+    assert stmts.len() == 1u64
+    assert stmts[0u64].transactions.is_empty()
+    let rec: ReconciliationReport = stmts[0u64].reconcile_balances()?
+    assert rec.balanced
+    assert rec.tx_count == 0u64
+    assert rec.opening_minor == 0i64
+    assert rec.actual_closing_minor == 0i64
+}
+
+test "amount_refuses_lossy_downscaling_and_overflow" {
+    let three_dec: Amount = Amount.new(12345u64, 3u8)
+    let lossy: bool = try {
+        let _ = three_dec.to_cents()?
+        false
+    } catch {
+        Mt940Error { kind, .. } => kind == .ArithmeticOverflow,
+    }
+    assert lossy
+
+    // Exact trailing zero downscale (`12,300` -> `1230` cents) succeeds cleanly.
+    let exact_three: Amount = Amount.new(12300u64, 3u8)
+    assert exact_three.to_cents()? == 1230i64
+
+    // Scale > 18 fails cleanly with ArithmeticOverflow without trapping.
+    let huge_scale: Amount = Amount.new(1u64, 25u8)
+    let ov: bool = try {
+        let _ = huge_scale.to_minor_units(2u8)?
+        false
+    } catch {
+        Mt940Error { kind, .. } => kind == .ArithmeticOverflow,
+    }
+    assert ov
+}
+
+test "currency_and_date_validation_errors" {
+    let bad_ccy: bool = try {
+        let _ = Currency.from_str("EU1")?
+        false
+    } catch {
+        Mt940Error { kind, .. } => kind == .InvalidCurrency,
+    }
+    assert bad_ccy
+
+    let bad_month: bool = try {
+        let _ = Date.new(2026u16, 13u8, 1u8)?
+        false
+    } catch {
+        Mt940Error { kind, .. } => kind == .InvalidDate,
+    }
+    assert bad_month
+
+    let bad_day: bool = try {
+        let _ = Date.new(2026u16, 4u8, 31u8)?
+        false
+    } catch {
+        Mt940Error { kind, .. } => kind == .InvalidDate,
+    }
+    assert bad_day
+
+    assert Currency.from_str("CHF")?.to_str() == "CHF"
+}
+
+test "tag_28c_empty_sequence_after_slash_accepted" {
+    let doc: str = ":20:SLASH28\n:25:ACC\n:28C:00005/\n:60F:C260101EUR10,00\n:62F:C260101EUR10,00\n"
+    let stmts: Vec<Statement> = parse_mt940_str(doc)?
+    assert stmts[0u64].statement_no.statement_no == 5u32
+    assert stmts[0u64].statement_no.raw_sequence == .Some("")
+}
