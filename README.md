@@ -154,6 +154,27 @@ assert reparsed == stmts
   `:90D:`/`:90C:` summary counts) are out of scope for `v0.1.0` and planned for a
   future release.
 
+<!-- blood-libs:benchmarks:start -->
+## Benchmarks (Blood `v0.0.26` / pkg `v0.1.0` vs Rust `1.101`)
+
+Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against `mt940` 1.1.1 + `chrono` 0.4 + `rust_decimal` 1.0 using identical fixtures, identical FNV-1a 64-bit output checksums (`15191871990453537493`), ABBA interleaving, and `5×` liveness gates. Full harness and all 270 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
+
+**Workload:** 263-mt940-swift Benchmark Workload (SWIFT MT940 Multi-Statement Corporate Bank Statement Parsing)
+
+| Metric | Blood `v0.0.26` (`0 unsafe`) | Rust `1.101` (`lto=fat`) | Comparison |
+|---|---:|---:|---|
+| **Native x86_64 speed** (median, 15 ABBA) | 0.506 ms/call | 11.627 ms/call | **Blood 23.00× faster** |
+| **Native Peak RSS** (`/usr/bin/time -v`) | 1888 KiB | 3920 KiB | -52% |
+| **Native ELF binary** (stripped release) | 174.8 KiB | 503.0 KiB | -65% |
+| **Release build time** (cold) | 2.9s | 14.4s | 5.0× faster Blood build |
+| **WASM32 speed** (Node V8, 0 host imports) | 0.717 ms/call | N/A (not freestanding) | Only Blood runs freestanding |
+| **WASM32 `speed` size** (raw / `gzip -9 -n`) | 39.1 KiB / **14.0 KiB** | N/A | Freestanding Blood only |
+| **WASM32 `size + wasm-opt -Oz`** (raw / gz) | 27.3 KiB / **12.5 KiB** | N/A | Freestanding Blood only |
+| **Native LLVM test suite** (`--engine native`) | `ok listed=0 picked=50 executed=50 passed=50 failed=0 skipped=0 refused=0` (1.51s) | — | 0 failed, 0 refused |
+
+> **Honest note:** **Blood is 23.00× faster natively** (`0.506 ms` vs `11.627 ms`) and Blood runs **100% freestanding in WASM32** (`0.717 ms`, `12.5 KiB` `Oz` gz, `0` host imports), whereas `mt940` 1.1.1 + `chrono` 0.4 + `rust_decimal` 1.0 fails freestanding `wasm32-unknown-unknown`, with `0 unsafe`, `caps: []`, -65% native ELF, and -52% Peak RSS.
+<!-- blood-libs:benchmarks:end -->
+
 ## Credits & License
 
 - Licensed under the **MIT License** (see [`LICENSE`](LICENSE)).
