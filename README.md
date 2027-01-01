@@ -1,8 +1,18 @@
 # `mt940_swift` — Pure Blood Zero-Alloc SWIFT MT940 & SEPA/ZKA Parser
 
-<!-- blood-libs:install:start -->
-> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/mt940-swift@v0.1.0 --name mt940_swift` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
-<!-- blood-libs:install:end -->
+<!-- blood-libs:header:start -->
+<p align="left"><a href="https://github.com/Blood-Libs/mt940-swift/actions/workflows/ci.yml"><img src="https://github.com/Blood-Libs/mt940-swift/actions/workflows/ci.yml/badge.svg" alt="CI"></a> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/blood-v0026.svg" alt="Blood v0.0.26"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/caps-empty.svg" alt="caps: []"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/unsafe-zero.svg" alt="0 unsafe"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/wasm-freestanding.svg" alt="wasm32 0 imports"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/license-mit.svg" alt="MIT"></p>
+
+> **Install (`Blood v0.0.26`):** `blood pkg add github:Blood-Libs/mt940-swift@v0.1.0 --name mt940_swift`
+> **Docs & Benchmarks:** [blood-libs.github.io/mt940-swift/](https://blood-libs.github.io/mt940-swift/) · **Catalog:** [Blood-Libs Catalog](https://github.com/Blood-Libs/.github/blob/main/CATALOG.md) · **All 340 benchmarks:** [Blood-Libs/benchmarks](https://github.com/Blood-Libs/benchmarks) · **Category:** Data, Formats & Docs
+
+| Target | Blood `v0.0.26` | Rust `1.101` | Delta |
+|---|---:|---:|---|
+| Native x86_64 | 0.506 ms | 11.627 ms | **Blood 23.00× faster** |
+| WASM32 `Oz` gz | 12.5 KiB | N/A (bindgen) | Blood only |
+| Native ELF / RSS | 174.8 KiB / 1888 KiB | 503.0 KiB / 3920 KiB | -65% ELF |
+| LLVM Tests | 50/50 passed (1.51s) | N/A | `0 failed` |
+<!-- blood-libs:header:end -->
 
 Clean-room, sans-I/O, zero-allocation **SWIFT MT940 (Customer Statement Message)**
 and **SEPA/ZKA `:86:`** bank statement parser, SIMD streaming engine, exact
