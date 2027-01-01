@@ -1,0 +1,26 @@
+# mt940-swift (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) zero-dep SWIFT MT940 bank statement wire codec: exact fixed-point Amount reconciliation, all 57 SEPA/SWIFT tx codes, structured :86: ZKA/SEPA subfields, SIMD zero-alloc stream & writers
+
+- Version: v0.1.0
+- Package name: mt940_swift
+- Install: `blood pkg add github:Blood-Libs/mt940-swift@v0.1.0 --name mt940_swift`
+- License: MIT
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Wire & Network Protocols
+- Repository: https://github.com/Blood-Libs/mt940-swift
+- Docs: https://blood-libs.github.io/mt940-swift/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 0.506 ms vs Rust 11.63 ms (23.00x Rust/Blood)
+- WASM32: Blood 0.717 ms (Rust N/A freestanding)
+- Native ELF: Blood 174.8 KiB vs Rust 503.0 KiB (-65%)
+- Peak RSS: Blood 1888 KiB vs Rust 3920 KiB (-52%)
+
+## Modules (5 source files, 5941 LOC, 34 pub fn)
+- `error.blood` (239 LOC, 1 pub fn, 5 pub types)
+- `parser.blood` (585 LOC, 11 pub fn, 1 pub types)
+- `stream.blood` (1895 LOC, 20 pub fn, 12 pub types)
+- `types.blood` (935 LOC, 0 pub fn, 17 pub types)
+- `writer.blood` (707 LOC, 2 pub fn, 4 pub types)
